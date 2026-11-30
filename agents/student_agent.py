@@ -697,27 +697,27 @@ def _eval_tables(state: GameState):
         _EVAL_CACHE[key] = (windows, line_w)
     return _EVAL_CACHE[key]
 
-def _line_potential(owner, topsize, perspective_player, other, line_w) -> float:
-    """Lines that only 'perspective_player' can still complete, weighted by piece count and piece size."""
-    mine = (owner == perspective_player)
+def _line_potential(owner, topsize, side, other, line_w) -> float:
+    """Lines that only 'side' can still complete, weighted by piece count and piece size."""
+    mine = (owner == side)
     cnt = mine.sum(axis=1)
     open_ = ((owner == other).sum(axis=1) == 0) & (cnt > 0)
     f = np.where(mine, SIZE_F[np.clip(topsize, 0, 2)], 0.0).sum(axis=1)
     return float((line_w[cnt] * f / np.maximum(cnt, 1))[open_].sum())
 
-def _near_cells(perspective_player, owner, windows) -> set:
-    """(row, col) cells that would complete a line for 'perspective_player', going by top pieces only"""
-    cnt = (owner == perspective_player).sum(axis=1)
+def _near_cells(side, owner, windows) -> set:
+    """(row, col) cells that would complete a line for 'side', going by top pieces only"""
+    cnt = (owner == side).sum(axis=1)
     cells = set()
     for w in np.nonzero(cnt == int(constants.WIN_LENGTH) - 1)[0]:
         for c, ow, in zip(windows[w], owner[w]):
-            if ow != perspective_player:
+            if ow != side:
                 cells.add(divmod(int(c), BOARD_SIZE))
 
     return cells
 
 def _winning_dests(state: GameState, side: int, cells: set) -> set:
-    """Destinations of moves that really win for `side`. Leaves `state` unchanged."""
+    """Destinations of moves that win for `side`. Leaves `state` unchanged."""
     found = set()
     swapped = (side != state.player_to_move)
     if swapped:
