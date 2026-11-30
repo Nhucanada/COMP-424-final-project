@@ -2,7 +2,7 @@
 
 Organized according to ARCHITECTURE.md:
   - Shared Constants & Move Encoding
-  - Section 1: Fast Game State, Move Generation & Terminal Logic (Person 1 — currently minimal helpers.py stub)
+  - Section 1: Fast Game State, Move Generation & Terminal Logic (Person 1)
   - Section 3: Heuristic Evaluation & Static Move Ordering (Person 3 — currently minimal 0.0 stub)
   - Section 2: Search Engine, Pruning, Time Management & StudentAgent (Person 2)
 """
@@ -24,11 +24,6 @@ from constants import (
 from helpers import (
     LINES,
     Move,
-    check_endgame,
-    check_winner,
-    copy_state,
-    execute_move,
-    get_valid_moves,
     top_view,
 )
 import numpy as np
@@ -48,7 +43,16 @@ TT_EXACT = 0
 TT_LOWER = 1
 TT_UPPER = 2
 
+NUM_CELLS = 16
 MOVE_SPACE = 816  # 48 placements (0..47) + 768 board moves (48..815)
+
+_CELL_COORDS = (
+    (0, 0), (0, 1), (0, 2), (0, 3),
+    (1, 0), (1, 1), (1, 2), (1, 3),
+    (2, 0), (2, 1), (2, 2), (2, 3),
+    (3, 0), (3, 1), (3, 2), (3, 3),
+)
+_ZOBRIST_CACHE: dict[str, object] = {}
 
 
 def move_id(move: Move) -> int:
@@ -60,121 +64,6 @@ def move_id(move: Move) -> int:
     sr, sc = move.src
     src_idx = (sr << 2) | sc
     return 48 + (move.size << 8) + (src_idx << 4) + dest_idx
-
-
-# ============================================================================
-# Section 1 — Fast State, Move Generation & Terminal Logic (Person 1)
-# Minimal fallback wrapper over helpers.py until Person 1 merges Section 1.
-# ============================================================================
-
-class GameState:
-    """Fallback state wrapper delegating to helpers.py (Person 1 replaces with fast in-place state)."""
-
-    def __init__(
-        self,
-        board: np.ndarray,
-        reserves: np.ndarray,
-        owners: np.ndarray,
-        sizes: np.ndarray,
-        obstacle: tuple[int, int],
-        live_lines: tuple[tuple[tuple[int, int], ...], ...],
-        player_to_move: int,
-        ply: int,
-        zobrist: int,
-    ) -> None:
-        self.board = board
-        self.reserves = reserves
-        self.owners = owners
-        self.sizes = sizes
-        self.obstacle = obstacle
-        self.live_lines = live_lines
-        self.player_to_move = player_to_move
-        self.ply = ply
-        self.zobrist = zobrist
-
-    @classmethod
-    def from_position(
-        cls,
-        board: np.ndarray,
-        reserves: np.ndarray,
-        player_to_move: int,
-        ply: int = 0,
-    ) -> "GameState":
-        b, r = copy_state(board, reserves)
-        owners, sizes = top_view(b)
-        obs = (-1, -1)
-        for rr in range(BOARD_SIZE):
-            for cc in range(BOARD_SIZE):
-                if b[rr, cc, 0] == OBSTACLE:
-                    obs = (rr, cc)
-                    break
-            if obs[0] != -1:
-                break
-        live_lines = tuple(ln for ln in LINES[int(constants.WIN_LENGTH)] if obs not in ln)
-        h = compute_zobrist(b, r, player_to_move)
-        return cls(b, r, owners, sizes, obs, live_lines, player_to_move, ply, h)
-
-    def get_legal_moves(self) -> list[Move]:
-        return get_valid_moves(self.board, self.reserves, self.player_to_move)
-
-    def apply_move(self, move: Move) -> tuple:
-        saved = (
-            self.board.copy(),
-            self.reserves.copy(),
-            self.owners.copy(),
-            self.sizes.copy(),
-            self.zobrist,
-        )
-        execute_move(self.board, self.reserves, self.player_to_move, move)
-        self.owners, self.sizes = top_view(self.board)
-        self.ply += 1
-        self.player_to_move = 3 - self.player_to_move
-        self.zobrist = compute_zobrist(self.board, self.reserves, self.player_to_move)
-        return saved
-
-    def undo_move(self, move: Move, undo_token: tuple) -> None:
-        b, r, owners, sizes, prev_z = undo_token
-        self.board = b
-        self.reserves = r
-        self.owners = owners
-        self.sizes = sizes
-        self.zobrist = prev_z
-        self.ply -= 1
-        self.player_to_move = 3 - self.player_to_move
-
-    def check_winner_after_last_move(self) -> int:
-        return check_winner(self.board, 3 - self.player_to_move)
-
-    def check_terminal(self, legal_moves: list[Move] | None = None) -> tuple[bool, int, str]:
-        return check_endgame(self.board, self.reserves, self.player_to_move, self.ply)
-
-
-# ============================================================================
-# Section 3 — Heuristic Evaluation & Static Move Ordering (Person 3)
-# Minimal neutral stubs until Person 3 merges Section 3.
-# ============================================================================
-
-def evaluate(state: GameState, perspective_player: int) -> float:
-    """Placeholder static evaluation (Person 3 implements domain heuristics here)."""
-    return 0.0
-
-
-def score_moves_static(state: GameState, moves: list[Move]) -> list[float]:
-    """Placeholder static move ordering (Person 3 implements move priors here)."""
-    return [0.0] * len(moves)
-
-
-# ============================================================================
-# Section 2 — Search Engine, Pruning, Time Management & StudentAgent (Person 2)
-# ============================================================================
-
-_CELL_COORDS = (
-    (0, 0), (0, 1), (0, 2), (0, 3),
-    (1, 0), (1, 1), (1, 2), (1, 3),
-    (2, 0), (2, 1), (2, 2), (2, 3),
-    (3, 0), (3, 1), (3, 2), (3, 3),
-)
-_ZOBRIST_CACHE: dict[str, object] = {}
 
 
 def _get_zobrist_tables() -> tuple[list, list, int]:
@@ -223,6 +112,581 @@ def compute_zobrist(board: np.ndarray, reserves: np.ndarray, player_to_move: int
     if player_to_move == PLAYER_2:
         h ^= z_turn
     return h
+
+
+# ============================================================================
+# Section 1 — Fast State, Move Generation & Terminal Logic (Person 1)
+# ============================================================================
+
+_STATE_CACHE: dict[str, object] = {}
+
+
+def _get_state_tables() -> tuple[dict[int, bytes], tuple, tuple, tuple, tuple, dict[int, int]]:
+    """Lazily precompute 16-bit win lookup tables and immutable Move byte-chunk tables."""
+    if "tables" in _STATE_CACHE:
+        return _STATE_CACHE["tables"]  # type: ignore[return-value]
+
+    masks = np.arange(1 << NUM_CELLS, dtype=np.uint16)
+    win_tables: dict[int, bytes] = {}
+    for k in (3, 4):
+        win_arr = np.zeros(1 << NUM_CELLS, dtype=np.uint8)
+        for ln in LINES[k]:
+            lm = 0
+            for rr, cc in ln:
+                lm |= 1 << ((rr << 2) | cc)
+            win_arr |= (masks & lm) == lm
+        win_tables[k] = win_arr.tobytes()
+
+    unchecked = Move._unchecked
+    bits_lo = [tuple(i for i in range(8) if (b >> i) & 1) for b in range(256)]
+    bits_hi = [tuple(i + 8 for i in range(8) if (b >> i) & 1) for b in range(256)]
+
+    place_singletons = [
+        [unchecked(None, _CELL_COORDS[d], s) for d in range(NUM_CELLS)]
+        for s in (SMALL, MEDIUM, LARGE)
+    ]
+    place_lo = tuple(
+        tuple(tuple(place_singletons[s][i] for i in bits_lo[b]) for b in range(256))
+        for s in (SMALL, MEDIUM, LARGE)
+    )
+    place_hi = tuple(
+        tuple(tuple(place_singletons[s][i] for i in bits_hi[b]) for b in range(256))
+        for s in (SMALL, MEDIUM, LARGE)
+    )
+
+    bmove_singletons = [
+        [
+            [
+                unchecked(_CELL_COORDS[src], _CELL_COORDS[dst], s) if dst != src else None
+                for dst in range(NUM_CELLS)
+            ]
+            for src in range(NUM_CELLS)
+        ]
+        for s in (SMALL, MEDIUM, LARGE)
+    ]
+    bmove_lo = tuple(
+        tuple(
+            tuple(
+                tuple(bmove_singletons[s][src][i] for i in bits_lo[b] if i != src)  # type: ignore[misc]
+                for b in range(256)
+            )
+            for src in range(NUM_CELLS)
+        )
+        for s in (SMALL, MEDIUM, LARGE)
+    )
+    bmove_hi = tuple(
+        tuple(
+            tuple(
+                tuple(bmove_singletons[s][src][i] for i in bits_hi[b] if i != src)  # type: ignore[misc]
+                for b in range(256)
+            )
+            for src in range(NUM_CELLS)
+        )
+        for s in (SMALL, MEDIUM, LARGE)
+    )
+
+    bit_to_idx = {1 << i: i for i in range(NUM_CELLS)}
+    tables = (win_tables, place_lo, place_hi, bmove_lo, bmove_hi, bit_to_idx)
+    _STATE_CACHE["tables"] = tables
+    return tables
+
+
+class GameState:
+    """In-place mutable game state with O(1) apply/undo, bitboard terminal checks, and incremental Zobrist."""
+
+    __slots__ = (
+        "board",
+        "reserves",
+        "owners",
+        "sizes",
+        "obstacle",
+        "obstacle_idx",
+        "live_lines",
+        "_live_line_cells",
+        "_live_line_masks",
+        "_cell_line_counts",
+        "_b_mv",
+        "_r_mv",
+        "_o_mv",
+        "_s_mv",
+        "_stk",
+        "_res",
+        "_own",
+        "_sz",
+        "p1_top_mask",
+        "p2_top_mask",
+        "_fit0",
+        "_fit1",
+        "_fit2",
+        "_z_board",
+        "_z_res",
+        "_z_turn",
+        "_win_tables",
+        "_place_lo",
+        "_place_hi",
+        "_bmove_lo",
+        "_bmove_hi",
+        "_bit_to_idx",
+        "player_to_move",
+        "ply",
+        "zobrist",
+    )
+
+    def __init__(
+        self,
+        board: np.ndarray,
+        reserves: np.ndarray,
+        owners: np.ndarray,
+        sizes: np.ndarray,
+        obstacle: tuple[int, int],
+        live_lines: tuple[tuple[tuple[int, int], ...], ...],
+        live_line_cells: tuple[tuple[int, ...], ...],
+        live_line_masks: tuple[int, ...],
+        cell_line_counts: tuple[int, ...],
+        player_to_move: int,
+        ply: int,
+        zobrist: int,
+    ) -> None:
+        self.board = board
+        self.reserves = reserves
+        self.owners = owners
+        self.sizes = sizes
+        self.obstacle = obstacle
+        self.obstacle_idx = ((obstacle[0] << 2) | obstacle[1]) if obstacle[0] >= 0 else -1
+        self.live_lines = live_lines
+        self._live_line_cells = live_line_cells
+        self._live_line_masks = live_line_masks
+        self._cell_line_counts = cell_line_counts
+
+        # Zero-copy 1D memoryviews mutate underlying C-contiguous NumPy arrays without subscript tuple allocs
+        self._b_mv = memoryview(board.ravel())
+        self._r_mv = memoryview(reserves.ravel())
+        self._o_mv = memoryview(owners.ravel())
+        self._s_mv = memoryview(sizes.ravel())
+
+        # Pure-Python int mirrors for fast reads in hot move-gen/apply/eval loops
+        self._stk = list(self._b_mv)
+        self._res = list(self._r_mv)
+        self._own = list(self._o_mv)
+        self._sz = list(self._s_mv)
+
+        p1_mask = 0
+        p2_mask = 0
+        f0 = 0
+        f1 = 0
+        f2 = 0
+        for idx in range(NUM_CELLS):
+            ow = self._own[idx]
+            if ow == OBSTACLE:
+                continue
+            bit = 1 << idx
+            if ow == PLAYER_1:
+                p1_mask |= bit
+            elif ow == PLAYER_2:
+                p2_mask |= bit
+            top_s = self._sz[idx]
+            if top_s < SMALL:
+                f0 |= bit
+                f1 |= bit
+                f2 |= bit
+            elif top_s < MEDIUM:
+                f1 |= bit
+                f2 |= bit
+            elif top_s < LARGE:
+                f2 |= bit
+
+        self.p1_top_mask = p1_mask
+        self.p2_top_mask = p2_mask
+        self._fit0 = f0
+        self._fit1 = f1
+        self._fit2 = f2
+
+        z_board, z_res, z_turn = _get_zobrist_tables()
+        self._z_board = z_board
+        self._z_res = z_res
+        self._z_turn = z_turn
+
+        win_tables, place_lo, place_hi, bmove_lo, bmove_hi, bit_to_idx = _get_state_tables()
+        self._win_tables = win_tables
+        self._place_lo = place_lo
+        self._place_hi = place_hi
+        self._bmove_lo = bmove_lo
+        self._bmove_hi = bmove_hi
+        self._bit_to_idx = bit_to_idx
+
+        self.player_to_move = player_to_move
+        self.ply = ply
+        self.zobrist = zobrist
+
+    @classmethod
+    def from_position(
+        cls,
+        board: np.ndarray,
+        reserves: np.ndarray,
+        player_to_move: int,
+        ply: int = 0,
+    ) -> "GameState":
+        """Build once at the start of step() from the referee's board and reserves arrays."""
+        b = np.array(board, dtype=np.int8, copy=True, order="C")
+        r = np.array(reserves, dtype=np.int8, copy=True, order="C")
+        owners, sizes = top_view(b)
+
+        obs = (-1, -1)
+        for rr in range(BOARD_SIZE):
+            for cc in range(BOARD_SIZE):
+                if b[rr, cc, 0] == OBSTACLE:
+                    obs = (rr, cc)
+                    break
+            if obs[0] != -1:
+                break
+
+        win_len = int(constants.WIN_LENGTH)
+        all_lines = LINES[win_len]
+        live_lines = tuple(
+            ln for ln in all_lines if all(b[rr, cc, 0] != OBSTACLE for rr, cc in ln)
+        )
+        live_line_cells = tuple(
+            tuple((rr << 2) | cc for rr, cc in ln) for ln in live_lines
+        )
+        live_line_masks = tuple(
+            sum(1 << idx for idx in ln_cells) for ln_cells in live_line_cells
+        )
+
+        counts = [0] * NUM_CELLS
+        for ln_cells in live_line_cells:
+            for idx in ln_cells:
+                counts[idx] += 1
+
+        h = compute_zobrist(b, r, player_to_move)
+        return cls(
+            board=b,
+            reserves=r,
+            owners=owners,
+            sizes=sizes,
+            obstacle=obs,
+            live_lines=live_lines,
+            live_line_cells=live_line_cells,
+            live_line_masks=live_line_masks,
+            cell_line_counts=tuple(counts),
+            player_to_move=player_to_move,
+            ply=ply,
+            zobrist=h,
+        )
+
+    def get_legal_moves(self) -> list[Move]:
+        """Return all legal moves for `self.player_to_move` in deterministic helpers.get_valid_moves order."""
+        p = self.player_to_move
+        res = self._res
+        r_base = p * 3
+        f0 = self._fit0
+        f1 = self._fit1
+        f2 = self._fit2
+        place_lo = self._place_lo
+        place_hi = self._place_hi
+
+        moves: list[Move] = []
+        extend = moves.extend
+
+        if res[r_base] > 0 and f0:
+            extend(place_lo[SMALL][f0 & 0xFF])
+            extend(place_hi[SMALL][f0 >> 8])
+        if res[r_base + 1] > 0 and f1:
+            extend(place_lo[MEDIUM][f1 & 0xFF])
+            extend(place_hi[MEDIUM][f1 >> 8])
+        if res[r_base + 2] > 0 and f2:
+            extend(place_lo[LARGE][f2 & 0xFF])
+            extend(place_hi[LARGE][f2 >> 8])
+
+        if not constants.ALLOW_MOVES:
+            return moves
+
+        pm = self.p1_top_mask if p == PLAYER_1 else self.p2_top_mask
+        if not pm:
+            return moves
+
+        sz = self._sz
+        fits = (f0, f1, f2)
+        bmove_lo = self._bmove_lo
+        bmove_hi = self._bmove_hi
+        bit_to_idx = self._bit_to_idx
+
+        while pm:
+            lsb = pm & -pm
+            pm ^= lsb
+            src_idx = bit_to_idx[lsb]
+            s = sz[src_idx]
+            dm = fits[s] & ~lsb
+            if dm:
+                extend(bmove_lo[s][src_idx][dm & 0xFF])
+                extend(bmove_hi[s][src_idx][dm >> 8])
+
+        return moves
+
+    def has_any_legal_move(self, player: int | None = None) -> bool:
+        """Fast O(1) bitboard check for whether `player` has at least one legal move."""
+        p = self.player_to_move if player is None else player
+        res = self._res
+        r_base = p * 3
+        if (
+            (res[r_base + 2] > 0 and self._fit2)
+            or (res[r_base + 1] > 0 and self._fit1)
+            or (res[r_base] > 0 and self._fit0)
+        ):
+            return True
+
+        if not constants.ALLOW_MOVES:
+            return False
+
+        pm = self.p1_top_mask if p == PLAYER_1 else self.p2_top_mask
+        if not pm:
+            return False
+
+        sz = self._sz
+        fits = (self._fit0, self._fit1, self._fit2)
+        bit_to_idx = self._bit_to_idx
+        while pm:
+            lsb = pm & -pm
+            pm ^= lsb
+            if fits[sz[bit_to_idx[lsb]]] & ~lsb:
+                return True
+        return False
+
+    def apply_move(self, move: Move) -> tuple[int, int, int, int, int, int, int, int]:
+        """Apply a legal `move` for `self.player_to_move` in place and return an O(1) undo token."""
+        p = self.player_to_move
+        dr, dc = move.dest
+        d_idx = (dr << 2) | dc
+        d_bit = 1 << d_idx
+        not_d_bit = ~d_bit
+        s = move.size
+
+        prev_zobrist = self.zobrist
+        prev_dest_owner = self._own[d_idx]
+        prev_dest_size = self._sz[d_idx]
+        p1_mask = self.p1_top_mask
+        p2_mask = self.p2_top_mask
+        f0 = self._fit0
+        f1 = self._fit1
+        f2 = self._fit2
+
+        undo_token = (prev_zobrist, prev_dest_owner, prev_dest_size, p1_mask, p2_mask, f0, f1, f2)
+        h = prev_zobrist
+
+        if move.src is None:
+            r_idx = p * 3 + s
+            prev_cnt = self._res[r_idx]
+            new_cnt = prev_cnt - 1
+            self._res[r_idx] = new_cnt
+            self._r_mv[r_idx] = new_cnt
+            z_res_ps = self._z_res[p][s]
+            if 0 <= prev_cnt < 5:
+                h ^= z_res_ps[prev_cnt]
+            if 0 <= new_cnt < 5:
+                h ^= z_res_ps[new_cnt]
+        else:
+            sr, sc = move.src
+            s_idx = (sr << 2) | sc
+            s_bit = 1 << s_idx
+            sb_base = s_idx * 3
+            stk = self._stk
+            stk[sb_base + s] = EMPTY
+            self._b_mv[sb_base + s] = EMPTY
+            h ^= self._z_board[s_idx][s][p]
+
+            under_owner = EMPTY
+            under_size = -1
+            if s == LARGE:
+                m_own = stk[sb_base + MEDIUM]
+                if m_own != EMPTY:
+                    under_owner = m_own
+                    under_size = MEDIUM
+                else:
+                    sm_own = stk[sb_base + SMALL]
+                    if sm_own != EMPTY:
+                        under_owner = sm_own
+                        under_size = SMALL
+            elif s == MEDIUM:
+                sm_own = stk[sb_base + SMALL]
+                if sm_own != EMPTY:
+                    under_owner = sm_own
+                    under_size = SMALL
+
+            self._own[s_idx] = under_owner
+            self._sz[s_idx] = under_size
+            self._o_mv[s_idx] = under_owner
+            self._s_mv[s_idx] = under_size
+
+            if under_owner != p:
+                not_s_bit = ~s_bit
+                if p == PLAYER_1:
+                    p1_mask &= not_s_bit
+                    if under_owner == PLAYER_2:
+                        p2_mask |= s_bit
+                else:
+                    p2_mask &= not_s_bit
+                    if under_owner == PLAYER_1:
+                        p1_mask |= s_bit
+
+            if under_size == -1:
+                f0 |= s_bit
+                f1 |= s_bit
+                f2 |= s_bit
+            elif under_size == SMALL:
+                f1 |= s_bit
+                f2 |= s_bit
+            else:
+                f2 |= s_bit
+
+        db_idx = d_idx * 3 + s
+        self._stk[db_idx] = p
+        self._b_mv[db_idx] = p
+        self._own[d_idx] = p
+        self._sz[d_idx] = s
+        self._o_mv[d_idx] = p
+        self._s_mv[d_idx] = s
+
+        if p == PLAYER_1:
+            p1_mask |= d_bit
+            p2_mask &= not_d_bit
+        else:
+            p2_mask |= d_bit
+            p1_mask &= not_d_bit
+
+        if s == SMALL:
+            f0 &= not_d_bit
+        elif s == MEDIUM:
+            f0 &= not_d_bit
+            f1 &= not_d_bit
+        else:
+            f0 &= not_d_bit
+            f1 &= not_d_bit
+            f2 &= not_d_bit
+
+        self.p1_top_mask = p1_mask
+        self.p2_top_mask = p2_mask
+        self._fit0 = f0
+        self._fit1 = f1
+        self._fit2 = f2
+        self.zobrist = h ^ self._z_board[d_idx][s][p] ^ self._z_turn
+        self.ply += 1
+        self.player_to_move = 3 - p
+        return undo_token
+
+    def undo_move(self, move: Move, undo_token: tuple) -> None:
+        """Restore exact state prior to `apply_move(move)` in O(1) with zero array allocations."""
+        (
+            self.zobrist,
+            prev_dest_owner,
+            prev_dest_size,
+            self.p1_top_mask,
+            self.p2_top_mask,
+            self._fit0,
+            self._fit1,
+            self._fit2,
+        ) = undo_token
+        mover = 3 - self.player_to_move
+        dr, dc = move.dest
+        d_idx = (dr << 2) | dc
+        s = move.size
+        db_idx = d_idx * 3 + s
+
+        self._stk[db_idx] = EMPTY
+        self._b_mv[db_idx] = EMPTY
+        self._own[d_idx] = prev_dest_owner
+        self._sz[d_idx] = prev_dest_size
+        self._o_mv[d_idx] = prev_dest_owner
+        self._s_mv[d_idx] = prev_dest_size
+
+        if move.src is None:
+            r_idx = mover * 3 + s
+            cnt = self._res[r_idx] + 1
+            self._res[r_idx] = cnt
+            self._r_mv[r_idx] = cnt
+        else:
+            sr, sc = move.src
+            s_idx = (sr << 2) | sc
+            sb_idx = s_idx * 3 + s
+            self._stk[sb_idx] = mover
+            self._b_mv[sb_idx] = mover
+            self._own[s_idx] = mover
+            self._sz[s_idx] = s
+            self._o_mv[s_idx] = mover
+            self._s_mv[s_idx] = s
+
+        self.ply -= 1
+        self.player_to_move = mover
+
+    def apply_pass(self) -> int:
+        """Pass turn in place when ALLOW_MOVES is False and current player has no legal placements."""
+        prev_z = self.zobrist
+        self.zobrist = prev_z ^ self._z_turn
+        self.ply += 1
+        self.player_to_move = 3 - self.player_to_move
+        return prev_z
+
+    def undo_pass(self, prev_z: int) -> None:
+        """Undo `apply_pass` in O(1)."""
+        self.zobrist = prev_z
+        self.ply -= 1
+        self.player_to_move = 3 - self.player_to_move
+
+    def check_winner_after_last_move(self) -> int:
+        """Check if the move JUST played by `3 - self.player_to_move` ended the game.
+        Enforces the Uncovering Rule: `self.player_to_move` (opponent of last_mover) is checked FIRST."""
+        win_tbl = self._win_tables[int(constants.WIN_LENGTH)]
+        if self.player_to_move == PLAYER_1:
+            if win_tbl[self.p1_top_mask]:
+                return PLAYER_1
+            if win_tbl[self.p2_top_mask]:
+                return PLAYER_2
+        else:
+            if win_tbl[self.p2_top_mask]:
+                return PLAYER_2
+            if win_tbl[self.p1_top_mask]:
+                return PLAYER_1
+        return 0
+
+    def check_terminal(self, legal_moves: list[Move] | None = None) -> tuple[bool, int, str]:
+        """Evaluate terminal status right before `self.player_to_move` acts at `self.ply`."""
+        w = self.check_winner_after_last_move()
+        if w != 0:
+            return (True, w, "revealed" if w == self.player_to_move else "line")
+        if self.ply >= constants.MAX_PLIES:
+            return (True, 0, "ply_cap")
+
+        has_moves = (
+            bool(legal_moves)
+            if legal_moves is not None
+            else self.has_any_legal_move(self.player_to_move)
+        )
+        if constants.ALLOW_MOVES:
+            if not has_moves:
+                return (True, 3 - self.player_to_move, "no_moves")
+            return (False, 0, "")
+
+        if not has_moves and not self.has_any_legal_move(3 - self.player_to_move):
+            return (True, 0, "exhausted")
+        return (False, 0, "")
+
+
+# ============================================================================
+# Section 3 — Heuristic Evaluation & Static Move Ordering (Person 3)
+# Minimal neutral stubs until Person 3 merges Section 3.
+# ============================================================================
+
+def evaluate(state: GameState, perspective_player: int) -> float:
+    """Placeholder static evaluation (Person 3 implements domain heuristics here)."""
+    return 0.0
+
+
+def score_moves_static(state: GameState, moves: list[Move]) -> list[float]:
+    """Placeholder static move ordering (Person 3 implements move priors here)."""
+    return [0.0] * len(moves)
+
+
+# ============================================================================
+# Section 2 — Search Engine, Pruning, Time Management & StudentAgent (Person 2)
+# ============================================================================
 
 
 def _is_tt_move_legal(state: GameState, move: Move) -> bool:
@@ -916,6 +1380,7 @@ class StudentAgent(Agent):
         super().__init__()
         self.name = "StudentAgent"
         _get_zobrist_tables()
+        _get_state_tables()
         self.turn_count = 0
         self.tt = TranspositionTable(power=18)
         self.engine = SearchEngine(self.tt)
