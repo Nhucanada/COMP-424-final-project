@@ -716,16 +716,24 @@ def _near_cells(perspective_player, owner, windows) -> set:
 
     return cells
 
-def _winning_dests(state: GameState, perspective_player: int, cells: set) -> set:
-    """Moves that win for 'perspective_player'. Uses copies, never mutates 'state'"""
+def _winning_dests(state: GameState, side: int, cells: set) -> set:
+    """Destinations of moves that really win for `side`. Leaves `state` unchanged."""
     found = set()
-    for m in get_valid_moves(state.board, state.reserves, perspective_player):
-        if m.dest in cells and m.dest not in found:
-            b, r = copy_state(state.board, state.reserves)
-            execute_move(b, r, perspective_player, m)
-            if check_winner(b, perspective_player) == perspective_player:
-                found.add(m.dest)
-
+    swapped = (side != state.player_to_move)
+    if swapped:
+        pz = state.apply_pass()       
+    try:
+        for m in state.get_legal_moves():
+            if m.dest in cells and m.dest not in found:
+                tok = state.apply_move(m)
+                try:
+                    if state.check_winner_after_last_move() == side:
+                        found.add(m.dest)
+                finally:
+                    state.undo_move(m, tok)
+    finally:
+        if swapped:
+            state.undo_pass(pz)
     return found
 
 
