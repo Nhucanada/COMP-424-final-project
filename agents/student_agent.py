@@ -674,14 +674,114 @@ class GameState:
 # Minimal neutral stubs until Person 3 merges Section 3.
 # ============================================================================
 
+SIZE_F = np.array([0.6, 0.8, 1.0])  # Solidity of a piece inside a line (S, M, L)
+SIZE_W = np.array([1.0, 2.0, 3.0])  # Value of a top piece by size
+RES_W = np.array([0.5, 1.0, 1.5])   # Value of a reserve piece by size
+W_LINE, W_SIZE, W_RES = 1.0, 1.0, 1.0  # Weights for line, size, and reserve contributions to evaluation
+THREAT_WIN = 5000.0  # Perspective's move can complete a line
+THREAT_ONE = 400.0  # Opponent has one threat
+THREAT_DOUBLE = 4000.0  # Opponent has two or more distinct threats
+
+_EVAL_CACHE: dict = {}
+
+def _eval_tables(state: GameState):
+    """Flat cell indices of the live lines, and line weights. Cached per (win length, obstacle)."""
+    k = int(constants.WIN_LENGTH)
+    key = (k, state.obstacle)
+    if key not in _EVAL_CACHE:
+        windows = np.array([[r * BOARD_SIZE + c for r, c in line] for line in state.live_lines], dtype=np.intp)
+        line_w = np.zeros(k + 1)
+        for n in range(1, k):
+            line_w[n] = 6.0 ** (n - 1)
+        line_w[k] = 1000.0
+        _EVAL_CACHE[key] = (windows, line_w)
+    return _EVAL_CACHE[key]
+
+def _line_potential(owner, topsize, perspective_player, other, line_w) -> float:
+    """Lines that only 'perspective_player' can still complete, weighted by piece count and piece size."""
+    mine = (owner == perspective_player)
+    cnt = mine.sum(axis=1)
+    open_ = ((owner == other).sum(axis=1) == 0) & (cnt > 0)
+    f = np.where(mine, SIZE_F[np.clip(topsize, 0, 2)], 0.0).sum(axis=1)
+    return float((line_w[cnt] * f / np.maximum(cnt, 1))[open_].sum())
+
+def _near_cells(perspective_player, owner, windows) -> set:
+    """(row, col) cells that would complete a line for 'perspective_player', going by top pieces only"""
+    cnt = (owner == perspective_player).sum(axis=1)
+    cells = set()
+    for w in np.nonzero(cnt == int(constants.WIN_LENGTH) - 1)[0]:
+        for c, ow, in zip(windows[w], owner[w]):
+            if ow != perspective_player:
+                cells.add(divmod(int(c), BOARD_SIZE))
+
+    return cells
+
+def _winning_dests(state: GameState, perspective_player: int, cells: set) -> set:
+    """Moves that win for 'perspective_player'. Uses copies, never mutates 'state'"""
+    found = set()
+    for m in get_valid_moves(state.board, state.reserves, perspective_player):
+        if m.dest in cells and m.dest not in found:
+            b, r = copy_state(state.board, state.reserves)
+            execute_move(b, r, perspective_player, m)
+            if check_winner(b, perspective_player) == perspective_player:
+                found.add(m.dest)
+
+    return found
+
+
 def evaluate(state: GameState, perspective_player: int) -> float:
     """Placeholder static evaluation (Person 3 implements domain heuristics here)."""
-    return 0.0
+    stm = state.player_to_move
+    other = 3 - stm
+    windows, line_w = _eval_tables(state)
+
+    fo = state.owners.reshape(-1)
+    fs = state.sizes.reshape(-1)
+    owner, topsize = fo[windows], fs[windows]
+
+    line = (_line_potential(owner, topsize, stm, other, line_w)
+            - _line_potential(owner, topsize, other, stm, line_w))
+    size = SIZE_W[fs[fo == stm]].sum() - SIZE_W[fs[fo == other]].sum()
+    res = (RES_W * state.reserves[stm]).sum() - (RES_W * state.reserves[other]).sum()
+
+    threat = 0.0
+    my_cells = _near_cells(stm, owner, windows)
+    if my_cells and _winning_dests(state, stm, my_cells):
+        threat = THREAT_WIN
+    else:
+        opp_cells = _near_cells(other, owner, windows)
+        if opp_cells:
+            n = len(_winning_dests(state, other, opp_cells))
+            threat = -THREAT_DOUBLE if n >= 2 else (-THREAT_ONE if n == 1 else 0.0)
+
+    v = W_LINE * line + W_SIZE * size + W_RES * res + threat
+    if perspective_player != stm:
+        v = -v
+    return float(max(-MAX_EVAL_SCORE, min(MAX_EVAL_SCORE, v)))
 
 
 def score_moves_static(state: GameState, moves: list[Move]) -> list[float]:
     """Placeholder static move ordering (Person 3 implements move priors here)."""
-    return [0.0] * len(moves)
+    stm = state.player_to_move
+    other = 3 - stm
+    windows, _ = _eval_tables(state)
+    o = state.owners.reshape(-1)[windows] if windows.size else None
+    mine = _near_cells(stm, o, windows) if o is not None else set()
+    theirs = _near_cells(other, o, windows) if o is not None else set()
+
+    scores = []
+    for m in moves:
+        s = 10.0 * m.size                         
+        if m.dest in mine:
+            s += 40_000.0                       
+        if m.dest in theirs:
+            s += 30_000.0                        
+        if int(state.owners[m.dest]) == other:
+            s += 20.0 * m.size                    
+        if m.src is not None:
+            s -= 5.0                       
+        scores.append(s)
+    return scores
 
 
 # ============================================================================
