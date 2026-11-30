@@ -3,7 +3,7 @@
 Organized according to ARCHITECTURE.md:
   - Shared Constants & Move Encoding
   - Section 1: Fast Game State, Move Generation & Terminal Logic (Person 1)
-  - Section 3: Heuristic Evaluation & Static Move Ordering (Person 3 — currently minimal 0.0 stub)
+  - Section 3: Heuristic Evaluation & Static Move Ordering (Person 3)
   - Section 2: Search Engine, Pruning, Time Management & StudentAgent (Person 2)
 """
 from __future__ import annotations
@@ -671,116 +671,432 @@ class GameState:
 
 # ============================================================================
 # Section 3 — Heuristic Evaluation & Static Move Ordering (Person 3)
-# Minimal neutral stubs until Person 3 merges Section 3.
 # ============================================================================
 
-SIZE_F = np.array([0.6, 0.8, 1.0])  # Solidity of a piece inside a line (S, M, L)
-SIZE_W = np.array([1.0, 2.0, 3.0])  # Value of a top piece by size
-RES_W = np.array([0.5, 1.0, 1.5])   # Value of a reserve piece by size
-W_LINE, W_SIZE, W_RES = 1.0, 1.0, 1.0  # Weights for line, size, and reserve contributions to evaluation
-THREAT_WIN = 5000.0  # Perspective's move can complete a line
-THREAT_ONE = 400.0  # Opponent has one threat
-THREAT_DOUBLE = 4000.0  # Opponent has two or more distinct threats
+# Piece solidity inside lines (S, M, L), top-piece board values, and reserve flexibility
+_SOLIDITY = (0.55, 0.80, 1.00)
+_TOP_VAL = (14.0, 30.0, 56.0)
+_INTERSECTION_VAL = (2.5, 5.0, 9.0)
+_RES_VAL = (8.0, 20.0, 42.0)
+_LAST_LARGE_RESERVE_BONUS = 16.0
 
-_EVAL_CACHE: dict = {}
+# Open-line base weights indexed by win_length -> piece count in line
+_OPEN_LINE_W = {
+    3: (0.0, 18.0, 165.0, 1000.0),
+    4: (0.0, 8.0, 54.0, 195.0, 1000.0),
+}
 
-def _eval_tables(state: GameState):
-    """Flat cell indices of the live lines, and line weights. Cached per (win length, obstacle)."""
-    k = int(constants.WIN_LENGTH)
-    key = (k, state.obstacle)
-    if key not in _EVAL_CACHE:
-        windows = np.array([[r * BOARD_SIZE + c for r, c in line] for line in state.live_lines], dtype=np.intp)
-        line_w = np.zeros(k + 1)
-        for n in range(1, k):
-            line_w[n] = 6.0 ** (n - 1)
-        line_w[k] = 1000.0
-        _EVAL_CACHE[key] = (windows, line_w)
-    return _EVAL_CACHE[key]
+# Tactical horizon threat weights (calibrated to SearchEngine ASPIRATION_DELTA=140 & contempt=5/35)
+_THREAT_STM_WIN = 2_800.0
+_THREAT_OPP_SINGLE = 95.0
+_THREAT_OPP_DEFENSIBLE_FORK = 360.0
+_THREAT_OPP_FORK = 1_900.0
 
-def _line_potential(owner, topsize, perspective_player, other, line_w) -> float:
-    """Lines that only 'perspective_player' can still complete, weighted by piece count and piece size."""
-    mine = (owner == perspective_player)
-    cnt = mine.sum(axis=1)
-    open_ = ((owner == other).sum(axis=1) == 0) & (cnt > 0)
-    f = np.where(mine, SIZE_F[np.clip(topsize, 0, 2)], 0.0).sum(axis=1)
-    return float((line_w[cnt] * f / np.maximum(cnt, 1))[open_].sum())
+# Static move-ordering weights (strictly within [-5_000, +5_000] per ARCHITECTURE.md Section 3.2)
+_ORDER_SIZE_BASE = (12.0, 28.0, 50.0)
+_ORDER_INTER_BASE = (6.0, 10.0, 15.0)
 
-def _near_cells(perspective_player, owner, windows) -> set:
-    """(row, col) cells that would complete a line for 'perspective_player', going by top pieces only"""
-    cnt = (owner == perspective_player).sum(axis=1)
-    cells = set()
-    for w in np.nonzero(cnt == int(constants.WIN_LENGTH) - 1)[0]:
-        for c, ow, in zip(windows[w], owner[w]):
-            if ow != perspective_player:
-                cells.add(divmod(int(c), BOARD_SIZE))
 
-    return cells
+def _uncovered_piece(stk: list[int], src_idx: int, top_size: int) -> tuple[int, int]:
+    """Return (owner, size) of the piece directly beneath `top_size` at `src_idx`."""
+    if top_size == SMALL:
+        return EMPTY, -1
+    sb = src_idx * 3
+    if top_size == LARGE:
+        m_own = stk[sb + MEDIUM]
+        if m_own != EMPTY:
+            return m_own, MEDIUM
+    s_own = stk[sb + SMALL]
+    if s_own != EMPTY:
+        return s_own, SMALL
+    return EMPTY, -1
 
-def _winning_dests(state: GameState, perspective_player: int, cells: set) -> set:
-    """Moves that win for 'perspective_player'. Uses copies, never mutates 'state'"""
-    found = set()
-    for m in get_valid_moves(state.board, state.reserves, perspective_player):
-        if m.dest in cells and m.dest not in found:
-            b, r = copy_state(state.board, state.reserves)
-            execute_move(b, r, perspective_player, m)
-            if check_winner(b, perspective_player) == perspective_player:
-                found.add(m.dest)
 
-    return found
+def _can_complete_line(
+    state: GameState,
+    player: int,
+    target_idx: int,
+    line_mask: int,
+    win_tbl: bytes,
+) -> bool:
+    """Return True in O(1) if `player` has a legal, uncover-safe move onto `target_idx` completing `line_mask`."""
+    t_sz = state._sz[target_idx]
+    if t_sz >= LARGE:
+        return False
+
+    res = state._res
+    r_base = player * 3
+    if res[r_base + LARGE] > 0:
+        return True
+    if t_sz < MEDIUM and res[r_base + MEDIUM] > 0:
+        return True
+    if t_sz < SMALL and res[r_base + SMALL] > 0:
+        return True
+
+    if not constants.ALLOW_MOVES:
+        return False
+
+    opp = 3 - player
+    pm = state.p1_top_mask if player == PLAYER_1 else state.p2_top_mask
+    opp_mask = state.p2_top_mask if player == PLAYER_1 else state.p1_top_mask
+    opp_after_cover = opp_mask & ~(1 << target_idx)
+    sz = state._sz
+    stk = state._stk
+    bit_to_idx = state._bit_to_idx
+
+    while pm:
+        lsb = pm & -pm
+        pm ^= lsb
+        src_idx = bit_to_idx[lsb]
+        s = sz[src_idx]
+        if s <= t_sz:
+            continue
+        u_own = EMPTY
+        if s == LARGE:
+            sb = src_idx * 3
+            u_own = stk[sb + MEDIUM]
+            if u_own == EMPTY:
+                u_own = stk[sb + SMALL]
+        elif s == MEDIUM:
+            u_own = stk[src_idx * 3 + SMALL]
+
+        if (lsb & line_mask) and u_own != player:
+            continue
+        if u_own == opp and win_tbl[opp_after_cover | lsb]:
+            continue
+        return True
+    return False
 
 
 def evaluate(state: GameState, perspective_player: int) -> float:
-    """Placeholder static evaluation (Person 3 implements domain heuristics here)."""
+    """Goblet-aware static evaluation of a non-terminal state from `perspective_player`'s viewpoint."""
     stm = state.player_to_move
-    other = 3 - stm
-    windows, line_w = _eval_tables(state)
+    k = int(constants.WIN_LENGTH)
+    win_tbl = state._win_tables[k]
+    line_w = _OPEN_LINE_W[k]
 
-    fo = state.owners.reshape(-1)
-    fs = state.sizes.reshape(-1)
-    owner, topsize = fo[windows], fs[windows]
+    own = state._own
+    sz = state._sz
+    stk = state._stk
+    res = state._res
+    cell_lines = state._cell_line_counts
+    p1_mask = state.p1_top_mask
+    p2_mask = state.p2_top_mask
 
-    line = (_line_potential(owner, topsize, stm, other, line_w)
-            - _line_potential(owner, topsize, other, stm, line_w))
-    size = SIZE_W[fs[fo == stm]].sum() - SIZE_W[fs[fo == other]].sum()
-    res = (RES_W * state.reserves[stm]).sum() - (RES_W * state.reserves[other]).sum()
+    # 1. Reserve flexibility balance + parachute retention bonus for keeping >=1 LARGE in reserve
+    p1_res_l = res[3 + LARGE]
+    p2_res_l = res[6 + LARGE]
+    p1_max_avail = LARGE if p1_res_l > 0 else (MEDIUM if res[3 + MEDIUM] > 0 else (SMALL if res[3] > 0 else -1))
+    p2_max_avail = LARGE if p2_res_l > 0 else (MEDIUM if res[6 + MEDIUM] > 0 else (SMALL if res[6] > 0 else -1))
 
-    threat = 0.0
-    my_cells = _near_cells(stm, owner, windows)
-    if my_cells and _winning_dests(state, stm, my_cells):
-        threat = THREAT_WIN
-    else:
-        opp_cells = _near_cells(other, owner, windows)
-        if opp_cells:
-            n = len(_winning_dests(state, other, opp_cells))
-            threat = -THREAT_DOUBLE if n >= 2 else (-THREAT_ONE if n == 1 else 0.0)
+    score_p1 = (
+        _RES_VAL[SMALL] * (res[3 + SMALL] - res[6 + SMALL])
+        + _RES_VAL[MEDIUM] * (res[3 + MEDIUM] - res[6 + MEDIUM])
+        + _RES_VAL[LARGE] * (p1_res_l - p2_res_l)
+        + (_LAST_LARGE_RESERVE_BONUS if p1_res_l > 0 else 0.0)
+        - (_LAST_LARGE_RESERVE_BONUS if p2_res_l > 0 else 0.0)
+    )
 
-    v = W_LINE * line + W_SIZE * size + W_RES * res + threat
+    # 2. Top-piece control, live-line intersections, and buried-stack suppression
+    occ = p1_mask | p2_mask
+    bit_to_idx = state._bit_to_idx
+    allow_mvs = constants.ALLOW_MOVES
+    while occ:
+        lsb = occ & -occ
+        occ ^= lsb
+        idx = bit_to_idx[lsb]
+        ow = own[idx]
+        top_s = sz[idx]
+        if allow_mvs:
+            if ow == PLAYER_1 and top_s > p1_max_avail:
+                p1_max_avail = top_s
+            elif ow == PLAYER_2 and top_s > p2_max_avail:
+                p2_max_avail = top_s
+
+        val = _TOP_VAL[top_s] + cell_lines[idx] * _INTERSECTION_VAL[top_s]
+        if top_s >= MEDIUM:
+            sb = idx * 3
+            if top_s == LARGE:
+                m_own = stk[sb + MEDIUM]
+                if m_own != EMPTY:
+                    val += 16.0 if m_own != ow else -5.0
+                else:
+                    s_own = stk[sb + SMALL]
+                    if s_own != EMPTY:
+                        val += 8.0 if s_own != ow else -5.0
+            else:
+                s_own = stk[sb + SMALL]
+                if s_own != EMPTY:
+                    val += 6.0 if s_own != ow else -5.0
+
+        if ow == PLAYER_1:
+            score_p1 += val
+        else:
+            score_p1 -= val
+
+    # 3. Live-line potential (distinguishing un-gobbleable LARGE locks from gobbleable S/M blockers)
+    #    plus exact 1-ply uncover-safe threat candidates
+    stm_has_win = False
+    opp_win_mask = 0
+    opp_shared_threat_cells = 0xFFFF
+    opp_threat_lines = 0
+
+    live_cells = state._live_line_cells
+    live_masks = state._live_line_masks
+    opp_top_mask = p2_mask if stm == PLAYER_1 else p1_mask
+
+    for ln_i in range(len(live_masks)):
+        ln_mask = live_masks[ln_i]
+        p1_in = p1_mask & ln_mask
+        p2_in = p2_mask & ln_mask
+        if not (p1_in | p2_in):
+            continue
+
+        ln = live_cells[ln_i]
+        p1_cnt = 0
+        p2_cnt = 0
+        p1_sol = 0.0
+        p2_sol = 0.0
+        p1_max_s = -1
+        p2_max_s = -1
+        non_p1_idx = -1
+        non_p2_idx = -1
+
+        for c_idx in ln:
+            ow = own[c_idx]
+            if ow == PLAYER_1:
+                p1_cnt += 1
+                cs = sz[c_idx]
+                p1_sol += _SOLIDITY[cs]
+                if cs > p1_max_s:
+                    p1_max_s = cs
+                non_p2_idx = c_idx
+            elif ow == PLAYER_2:
+                p2_cnt += 1
+                cs = sz[c_idx]
+                p2_sol += _SOLIDITY[cs]
+                if cs > p2_max_s:
+                    p2_max_s = cs
+                non_p1_idx = c_idx
+            else:
+                non_p1_idx = c_idx
+                non_p2_idx = c_idx
+
+        # P1 offensive potential on this line
+        if p1_cnt > 0:
+            avg_sol = p1_sol / p1_cnt
+            if p2_cnt == 0:
+                score_p1 += line_w[p1_cnt] * avg_sol
+            elif p2_cnt == 1 and p2_max_s < LARGE and p1_max_avail > p2_max_s:
+                if p1_cnt == k - 1:
+                    score_p1 += (0.60 * line_w[p1_cnt]) * avg_sol
+                elif p1_cnt == k - 2 and k == 4:
+                    score_p1 += (0.50 * line_w[p1_cnt]) * avg_sol
+
+        # P2 offensive potential on this line
+        if p2_cnt > 0:
+            avg_sol = p2_sol / p2_cnt
+            if p1_cnt == 0:
+                score_p1 -= line_w[p2_cnt] * avg_sol
+            elif p1_cnt == 1 and p1_max_s < LARGE and p2_max_avail > p1_max_s:
+                if p2_cnt == k - 1:
+                    score_p1 -= (0.60 * line_w[p2_cnt]) * avg_sol
+                elif p2_cnt == k - 2 and k == 4:
+                    score_p1 -= (0.50 * line_w[p2_cnt]) * avg_sol
+
+        # Pin penalty: top piece covering an opponent piece on a line where opponent already has k-1 pieces
+        if p2_cnt == k - 1 and own[non_p2_idx] == PLAYER_1 and sz[non_p2_idx] >= MEDIUM:
+            u_own, _ = _uncovered_piece(stk, non_p2_idx, sz[non_p2_idx])
+            if u_own == PLAYER_2:
+                score_p1 -= 16.0
+        if p1_cnt == k - 1 and own[non_p1_idx] == PLAYER_2 and sz[non_p1_idx] >= MEDIUM:
+            u_own, _ = _uncovered_piece(stk, non_p1_idx, sz[non_p1_idx])
+            if u_own == PLAYER_1:
+                score_p1 += 16.0
+
+        # Exact 1-ply win / threat checks relative to side to move
+        if stm == PLAYER_1:
+            if not stm_has_win and p1_cnt == k - 1:
+                if _can_complete_line(state, PLAYER_1, non_p1_idx, ln_mask, win_tbl):
+                    stm_has_win = True
+            if p2_cnt == k - 1:
+                t_bit = 1 << non_p2_idx
+                if _can_complete_line(state, PLAYER_2, non_p2_idx, ln_mask, win_tbl):
+                    opp_win_mask |= t_bit
+                    opp_shared_threat_cells &= opp_top_mask & ln_mask
+                    opp_threat_lines += 1
+        else:
+            if not stm_has_win and p2_cnt == k - 1:
+                if _can_complete_line(state, PLAYER_2, non_p2_idx, ln_mask, win_tbl):
+                    stm_has_win = True
+            if p1_cnt == k - 1:
+                t_bit = 1 << non_p1_idx
+                if _can_complete_line(state, PLAYER_1, non_p1_idx, ln_mask, win_tbl):
+                    opp_win_mask |= t_bit
+                    opp_shared_threat_cells &= opp_top_mask & ln_mask
+                    opp_threat_lines += 1
+
+    # 4. Side-to-move tactical threat score
+    stm_score = score_p1 if stm == PLAYER_1 else -score_p1
+    if stm_has_win:
+        stm_score += _THREAT_STM_WIN
+    elif opp_win_mask:
+        n_threats = opp_win_mask.bit_count()
+        if n_threats >= 2:
+            can_defend_fork = False
+            if opp_threat_lines >= 2 and opp_shared_threat_cells:
+                inter_lsb = opp_shared_threat_cells & -opp_shared_threat_cells
+                inter_idx = bit_to_idx[inter_lsb]
+                if _can_complete_line(state, stm, inter_idx, 0, win_tbl):
+                    can_defend_fork = True
+            stm_score -= _THREAT_OPP_DEFENSIBLE_FORK if can_defend_fork else _THREAT_OPP_FORK
+        else:
+            stm_score -= _THREAT_OPP_SINGLE
+
     if perspective_player != stm:
-        v = -v
-    return float(max(-MAX_EVAL_SCORE, min(MAX_EVAL_SCORE, v)))
+        stm_score = -stm_score
+    if stm_score > MAX_EVAL_SCORE:
+        return MAX_EVAL_SCORE
+    if stm_score < -MAX_EVAL_SCORE:
+        return -MAX_EVAL_SCORE
+    return stm_score
 
 
 def score_moves_static(state: GameState, moves: list[Move]) -> list[float]:
-    """Placeholder static move ordering (Person 3 implements move priors here)."""
+    """Fast bitwise Goblet-aware static move ordering strictly bounded within [-5_000, +5_000]."""
     stm = state.player_to_move
     other = 3 - stm
-    windows, _ = _eval_tables(state)
-    o = state.owners.reshape(-1)[windows] if windows.size else None
-    mine = _near_cells(stm, o, windows) if o is not None else set()
-    theirs = _near_cells(other, o, windows) if o is not None else set()
+    k = int(constants.WIN_LENGTH)
+    win_tbl = state._win_tables[k]
 
-    scores = []
+    own = state._own
+    sz = state._sz
+    stk = state._stk
+    cell_lines = state._cell_line_counts
+    live_masks = state._live_line_masks
+
+    my_mask = state.p1_top_mask if stm == PLAYER_1 else state.p2_top_mask
+    opp_mask = state.p2_top_mask if stm == PLAYER_1 else state.p1_top_mask
+    not_large_mask = state._fit2
+
+    my_win_bits = 0
+    win_masks_at_dest: dict[int, int] | None = None
+    opp_block_bits = 0
+    opp_double_block_bits = 0
+    opp_gob_bits = 0
+    opp_double_gob_bits = 0
+    adv2_bits = 0
+    adv1_bits = 0
+
+    for ln_mask in live_masks:
+        my_in = my_mask & ln_mask
+        opp_in = opp_mask & ln_mask
+        if not (my_in | opp_in):
+            continue
+        mc = my_in.bit_count()
+        oc = opp_in.bit_count()
+
+        if mc == k - 1:
+            rem_bit = (ln_mask ^ my_in) & not_large_mask
+            if rem_bit:
+                my_win_bits |= rem_bit
+                if win_masks_at_dest is None:
+                    win_masks_at_dest = {rem_bit: ln_mask}
+                elif rem_bit in win_masks_at_dest:
+                    win_masks_at_dest[rem_bit] &= ln_mask
+                else:
+                    win_masks_at_dest[rem_bit] = ln_mask
+        elif mc > 0 and oc <= 1 and not (opp_in & ~not_large_mask):
+            open_targets = (ln_mask ^ my_in) & not_large_mask
+            if mc == k - 2:
+                adv2_bits |= open_targets
+            else:
+                adv1_bits |= open_targets
+
+        if oc == k - 1:
+            rem_bit = (ln_mask ^ opp_in) & not_large_mask
+            if rem_bit:
+                opp_double_block_bits |= opp_block_bits & rem_bit
+                opp_block_bits |= rem_bit
+                g_bits = opp_in & not_large_mask
+                opp_double_gob_bits |= opp_gob_bits & g_bits
+                opp_gob_bits |= g_bits
+
+    scores: list[float] = []
+    append = scores.append
+
     for m in moves:
-        s = 10.0 * m.size                         
-        if m.dest in mine:
-            s += 40_000.0                       
-        if m.dest in theirs:
-            s += 30_000.0                        
-        if int(state.owners[m.dest]) == other:
-            s += 20.0 * m.size                    
-        if m.src is not None:
-            s -= 5.0                       
-        scores.append(s)
+        dest = m.dest
+        d_idx = (dest[0] << 2) | dest[1]
+        d_bit = 1 << d_idx
+        s = m.size
+
+        pri = _ORDER_SIZE_BASE[s] + cell_lines[d_idx] * _ORDER_INTER_BASE[s]
+        if d_bit & adv2_bits:
+            pri += 150.0
+        elif d_bit & adv1_bits:
+            pri += 45.0
+
+        d_own = own[d_idx]
+        if d_own == other:
+            pri += 260.0 + 110.0 * sz[d_idx] - 20.0 * s
+        elif d_own == stm:
+            pri -= 65.0
+
+        if d_bit & (opp_block_bits | opp_gob_bits):
+            if d_bit & opp_block_bits:
+                size_lock = 650.0 if s == LARGE else (140.0 if s == MEDIUM else 0.0)
+                pri += (4_400.0 if (d_bit & opp_double_block_bits) else 2_200.0) + size_lock
+            if d_bit & opp_gob_bits:
+                pri += 4_200.0 if (d_bit & opp_double_gob_bits) else 2_100.0
+
+        msrc = m.src
+        if msrc is None:
+            if d_bit & my_win_bits:
+                pri += 4_800.0 - 30.0 * s
+        else:
+            s_idx = (msrc[0] << 2) | msrc[1]
+            s_bit = 1 << s_idx
+            pri -= 10.0 + cell_lines[s_idx] * 8.0
+
+            u_own = EMPTY
+            u_sz = -1
+            if s == LARGE:
+                sb = s_idx * 3
+                m_own = stk[sb + MEDIUM]
+                if m_own != EMPTY:
+                    u_own = m_own
+                    u_sz = MEDIUM
+                else:
+                    s_own = stk[sb + SMALL]
+                    if s_own != EMPTY:
+                        u_own = s_own
+                        u_sz = SMALL
+            elif s == MEDIUM:
+                s_own = stk[s_idx * 3 + SMALL]
+                if s_own != EMPTY:
+                    u_own = s_own
+                    u_sz = SMALL
+
+            if u_own == other and win_tbl[(opp_mask & ~d_bit) | s_bit]:
+                pri = -5_000.0
+            else:
+                if u_own == other:
+                    pri -= 650.0 + 250.0 * (u_sz + 1)
+                elif u_own == stm:
+                    pri += 35.0
+
+                if (d_bit & my_win_bits) and win_masks_at_dest is not None:
+                    w_mask = win_masks_at_dest[d_bit]
+                    if not (s_bit & w_mask) or u_own == stm:
+                        pri += 4_800.0 - 30.0 * s
+
+        if pri > 5_000.0:
+            pri = 5_000.0
+        elif pri < -5_000.0:
+            pri = -5_000.0
+        append(pri)
+
     return scores
 
 
