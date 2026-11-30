@@ -673,12 +673,12 @@ class GameState:
 # Section 3 — Heuristic Evaluation & Static Move Ordering (Person 3)
 # ============================================================================
 
-# Piece solidity inside lines (S, M, L), top-piece board values, and reserve flexibility
-_SOLIDITY = (0.55, 0.80, 1.00)
-_TOP_VAL = (14.0, 30.0, 56.0)
-_INTERSECTION_VAL = (2.5, 5.0, 9.0)
-_RES_VAL = (8.0, 20.0, 42.0)
-_LAST_LARGE_RESERVE_BONUS = 16.0
+# Piece solidity inside lines (S, M, L), top-piece board values, and reserve values
+SIZE_F = (0.55, 0.80, 1.00)
+SIZE_W = (14.0, 30.0, 56.0)
+INTERSECTION_W = (2.5, 5.0, 9.0)
+RES_W = (8.0, 20.0, 42.0)
+LAST_LARGE_RESERVE_BONUS = 16.0
 
 # Open-line base weights indexed by win_length -> piece count in line
 _OPEN_LINE_W = {
@@ -687,10 +687,11 @@ _OPEN_LINE_W = {
 }
 
 # Tactical horizon threat weights (calibrated to SearchEngine ASPIRATION_DELTA=140 & contempt=5/35)
-_THREAT_STM_WIN = 2_800.0
-_THREAT_OPP_SINGLE = 95.0
-_THREAT_OPP_DEFENSIBLE_FORK = 360.0
-_THREAT_OPP_FORK = 1_900.0
+THREAT_WIN = 2_800.0
+THREAT_ONE = 95.0
+THREAT_DEFENSIBLE_FORK = 360.0
+THREAT_UNBLOCKABLE_ONE = 1_500.0
+THREAT_DOUBLE = 1_900.0
 
 # Static move-ordering weights (strictly within [-5_000, +5_000] per ARCHITECTURE.md Section 3.2)
 _ORDER_SIZE_BASE = (12.0, 28.0, 50.0)
@@ -714,18 +715,18 @@ def _uncovered_piece(stk: list[int], src_idx: int, top_size: int) -> tuple[int, 
 
 def _can_complete_line(
     state: GameState,
-    player: int,
+    side: int,
     target_idx: int,
     line_mask: int,
     win_tbl: bytes,
 ) -> bool:
-    """Return True in O(1) if `player` has a legal, uncover-safe move onto `target_idx` completing `line_mask`."""
+    """Return True in O(1) if `side` has a legal, uncover-safe move onto `target_idx` completing `line_mask`."""
     t_sz = state._sz[target_idx]
     if t_sz >= LARGE:
         return False
 
     res = state._res
-    r_base = player * 3
+    r_base = side * 3
     if res[r_base + LARGE] > 0:
         return True
     if t_sz < MEDIUM and res[r_base + MEDIUM] > 0:
@@ -736,9 +737,9 @@ def _can_complete_line(
     if not constants.ALLOW_MOVES:
         return False
 
-    opp = 3 - player
-    pm = state.p1_top_mask if player == PLAYER_1 else state.p2_top_mask
-    opp_mask = state.p2_top_mask if player == PLAYER_1 else state.p1_top_mask
+    opp = 3 - side
+    pm = state.p1_top_mask if side == PLAYER_1 else state.p2_top_mask
+    opp_mask = state.p2_top_mask if side == PLAYER_1 else state.p1_top_mask
     opp_after_cover = opp_mask & ~(1 << target_idx)
     sz = state._sz
     stk = state._stk
@@ -760,7 +761,7 @@ def _can_complete_line(
         elif s == MEDIUM:
             u_own = stk[src_idx * 3 + SMALL]
 
-        if (lsb & line_mask) and u_own != player:
+        if (lsb & line_mask) and u_own != side:
             continue
         if u_own == opp and win_tbl[opp_after_cover | lsb]:
             continue
@@ -782,19 +783,20 @@ def evaluate(state: GameState, perspective_player: int) -> float:
     cell_lines = state._cell_line_counts
     p1_mask = state.p1_top_mask
     p2_mask = state.p2_top_mask
+    not_large_mask = state._fit2
 
-    # 1. Reserve flexibility balance + parachute retention bonus for keeping >=1 LARGE in reserve
+    # 1. Reserve flexibility balance + retention bonus for keeping >=1 LARGE in reserve
     p1_res_l = res[3 + LARGE]
     p2_res_l = res[6 + LARGE]
     p1_max_avail = LARGE if p1_res_l > 0 else (MEDIUM if res[3 + MEDIUM] > 0 else (SMALL if res[3] > 0 else -1))
     p2_max_avail = LARGE if p2_res_l > 0 else (MEDIUM if res[6 + MEDIUM] > 0 else (SMALL if res[6] > 0 else -1))
 
     score_p1 = (
-        _RES_VAL[SMALL] * (res[3 + SMALL] - res[6 + SMALL])
-        + _RES_VAL[MEDIUM] * (res[3 + MEDIUM] - res[6 + MEDIUM])
-        + _RES_VAL[LARGE] * (p1_res_l - p2_res_l)
-        + (_LAST_LARGE_RESERVE_BONUS if p1_res_l > 0 else 0.0)
-        - (_LAST_LARGE_RESERVE_BONUS if p2_res_l > 0 else 0.0)
+        RES_W[SMALL] * (res[3 + SMALL] - res[6 + SMALL])
+        + RES_W[MEDIUM] * (res[3 + MEDIUM] - res[6 + MEDIUM])
+        + RES_W[LARGE] * (p1_res_l - p2_res_l)
+        + (LAST_LARGE_RESERVE_BONUS if p1_res_l > 0 else 0.0)
+        - (LAST_LARGE_RESERVE_BONUS if p2_res_l > 0 else 0.0)
     )
 
     # 2. Top-piece control, live-line intersections, and buried-stack suppression
@@ -813,7 +815,7 @@ def evaluate(state: GameState, perspective_player: int) -> float:
             elif ow == PLAYER_2 and top_s > p2_max_avail:
                 p2_max_avail = top_s
 
-        val = _TOP_VAL[top_s] + cell_lines[idx] * _INTERSECTION_VAL[top_s]
+        val = SIZE_W[top_s] + cell_lines[idx] * INTERSECTION_W[top_s]
         if top_s >= MEDIUM:
             sb = idx * 3
             if top_s == LARGE:
@@ -867,14 +869,14 @@ def evaluate(state: GameState, perspective_player: int) -> float:
             if ow == PLAYER_1:
                 p1_cnt += 1
                 cs = sz[c_idx]
-                p1_sol += _SOLIDITY[cs]
+                p1_sol += SIZE_F[cs]
                 if cs > p1_max_s:
                     p1_max_s = cs
                 non_p2_idx = c_idx
             elif ow == PLAYER_2:
                 p2_cnt += 1
                 cs = sz[c_idx]
-                p2_sol += _SOLIDITY[cs]
+                p2_sol += SIZE_F[cs]
                 if cs > p2_max_s:
                     p2_max_s = cs
                 non_p1_idx = c_idx
@@ -939,7 +941,7 @@ def evaluate(state: GameState, perspective_player: int) -> float:
     # 4. Side-to-move tactical threat score
     stm_score = score_p1 if stm == PLAYER_1 else -score_p1
     if stm_has_win:
-        stm_score += _THREAT_STM_WIN
+        stm_score += THREAT_WIN
     elif opp_win_mask:
         n_threats = opp_win_mask.bit_count()
         if n_threats >= 2:
@@ -949,9 +951,20 @@ def evaluate(state: GameState, perspective_player: int) -> float:
                 inter_idx = bit_to_idx[inter_lsb]
                 if _can_complete_line(state, stm, inter_idx, 0, win_tbl):
                     can_defend_fork = True
-            stm_score -= _THREAT_OPP_DEFENSIBLE_FORK if can_defend_fork else _THREAT_OPP_FORK
+            stm_score -= THREAT_DEFENSIBLE_FORK if can_defend_fork else THREAT_DOUBLE
         else:
-            stm_score -= _THREAT_OPP_SINGLE
+            # Check if opponent's single threat is an unblockable all-LARGE lockout (stm lacks any LARGE)
+            stm_max_avail = p1_max_avail if stm == PLAYER_1 else p2_max_avail
+            opp_res_l = p2_res_l if stm == PLAYER_1 else p1_res_l
+            opp_large_outside = (opp_top_mask & ~not_large_mask) & ~opp_shared_threat_cells
+            if (
+                stm_max_avail < LARGE
+                and (opp_shared_threat_cells & not_large_mask) == 0
+                and (opp_res_l > 0 or (allow_mvs and opp_large_outside != 0))
+            ):
+                stm_score -= THREAT_UNBLOCKABLE_ONE
+            else:
+                stm_score -= THREAT_ONE
 
     if perspective_player != stm:
         stm_score = -stm_score
