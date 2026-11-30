@@ -225,6 +225,47 @@ def compute_zobrist(board: np.ndarray, reserves: np.ndarray, player_to_move: int
     return h
 
 
+def _is_tt_move_legal(state: GameState, move: Move) -> bool:
+    """Fast O(1) legality check for a TT move using only public GameState fields."""
+    p = state.player_to_move
+    dr, dc = move.dest
+    if int(state.owners[dr, dc]) == OBSTACLE or int(state.sizes[dr, dc]) >= move.size:
+        return False
+    if move.src is None:
+        return int(state.reserves[p, move.size]) >= 1
+    if not constants.ALLOW_MOVES or move.src == move.dest:
+        return False
+    sr, sc = move.src
+    return int(state.owners[sr, sc]) == p and int(state.sizes[sr, sc]) == move.size
+
+
+def _move_uncovers_piece(state: GameState, move: Move) -> bool:
+    """Return True if lifting `move.src` exposes a covered piece underneath."""
+    if move.src is None or move.size == SMALL:
+        return False
+    sr, sc = move.src
+    if move.size == LARGE:
+        return int(state.board[sr, sc, MEDIUM]) != EMPTY or int(state.board[sr, sc, SMALL]) != EMPTY
+    return int(state.board[sr, sc, SMALL]) != EMPTY
+
+
+def _generate_large_recaptures(state: GameState, target_dest: tuple[int, int]) -> list[Move]:
+    """Generate all legal LARGE moves onto `target_dest` in O(1) without full move generation."""
+    dr, dc = target_dest
+    if int(state.owners[dr, dc]) == OBSTACLE or int(state.sizes[dr, dc]) >= LARGE:
+        return []
+    p = state.player_to_move
+    recaps: list[Move] = []
+    unchecked = Move._unchecked
+    if int(state.reserves[p, LARGE]) >= 1:
+        recaps.append(unchecked(None, target_dest, LARGE))
+    if constants.ALLOW_MOVES:
+        for sr, sc in _CELL_COORDS:
+            if (sr, sc) != target_dest and int(state.owners[sr, sc]) == p and int(state.sizes[sr, sc]) == LARGE:
+                recaps.append(unchecked((sr, sc), target_dest, LARGE))
+    return recaps
+
+
 class SearchTimeout(Exception):
     """Raised internally when the step wall-clock budget is exhausted."""
 
@@ -257,7 +298,7 @@ class TimeManager:
 
 
 class TranspositionTable:
-    """Fixed-capacity Zobrist transposition table (262,144 slots, <35 MB RSS) with age replacement."""
+    """Fixed-capacity Zobrist transposition table (262,144 slots, <35 MB RSS) with multi-turn aging."""
 
     __slots__ = ("size", "mask", "keys", "depths", "scores", "flags", "moves", "ages", "age", "hits")
 
@@ -287,11 +328,13 @@ class TranspositionTable:
     def store(self, zobrist: int, depth: int, score: float, flag: int, best_move: Move | None) -> None:
         idx = zobrist & self.mask
         existing_key = self.keys[idx]
+        age_diff = (self.age - self.ages[idx]) & 0xFFFF
+        # Protect deep PV entries from the immediately preceding turn against shallow leaf overwrites
         if (
             existing_key == 0
-            or self.ages[idx] != self.age
             or existing_key == zobrist
-            or depth >= self.depths[idx]
+            or age_diff >= 2
+            or depth + (1 if age_diff == 1 else 0) >= self.depths[idx]
         ):
             if existing_key == zobrist and best_move is None:
                 best_move = self.moves[idx]
@@ -320,19 +363,31 @@ def _from_tt_score(score: float, root_dist: int) -> float:
 
 
 class SearchEngine:
-    """Iterative Deepening Principal Variation Search (Negamax Alpha-Beta) engine."""
+    """Iterative Deepening PVS Alpha-Beta engine with Staged TT, LMR, and Recapture Quiescence."""
 
     NULL_WIN_EPS = 0.05
     ASPIRATION_DELTA = 140.0
     MAX_PLY_DEPTH = 64
 
-    def __init__(self, tt: TranspositionTable) -> None:
+    def __init__(
+        self,
+        tt: TranspositionTable,
+        *,
+        use_lmr: bool = True,
+        use_quiescence: bool = True,
+        use_staged_tt: bool = True,
+    ) -> None:
         self.tt = tt
+        self.use_lmr = use_lmr
+        self.use_quiescence = use_quiescence
+        self.use_staged_tt = use_staged_tt
         self.killers: list[list[Move | None]] = [[None, None] for _ in range(self.MAX_PLY_DEPTH + 4)]
         self.history: list[list[int]] = [[0] * MOVE_SPACE for _ in range(3)]
         self.nodes = 0
         self.beta_cutoffs = 0
         self.first_move_cutoffs = 0
+        self.tt_cutoffs = 0
+        self.lmr_reductions = 0
         self.selective_depth = 0
         self.contempt = 0.0
         self.timer: TimeManager | None = None
@@ -349,18 +404,23 @@ class SearchEngine:
             k[0] = None
             k[1] = None
 
-    def _record_killer_and_history(self, state: GameState, move: Move, depth: int, root_dist: int) -> None:
-        dr, dc = move.dest
-        is_gobble = int(state.owners[dr, dc]) != EMPTY
-        if not is_gobble and root_dist < len(self.killers):
+    def _record_killer_and_history(
+        self,
+        player: int,
+        move: Move,
+        was_gobble: bool,
+        depth: int,
+        root_dist: int,
+    ) -> None:
+        if not was_gobble and root_dist < len(self.killers):
             slot = self.killers[root_dist]
             if slot[0] != move:
                 slot[1] = slot[0]
                 slot[0] = move
         mid = move_id(move)
         bonus = depth * depth
-        val = self.history[state.player_to_move][mid] + bonus
-        self.history[state.player_to_move][mid] = val if val < 500_000 else 500_000
+        val = self.history[player][mid] + bonus
+        self.history[player][mid] = val if val < 500_000 else 500_000
 
     def _order_moves(
         self,
@@ -406,6 +466,8 @@ class SearchEngine:
         self.nodes = 0
         self.beta_cutoffs = 0
         self.first_move_cutoffs = 0
+        self.tt_cutoffs = 0
+        self.lmr_reductions = 0
         self.selective_depth = 0
 
         root_player = state.player_to_move
@@ -421,8 +483,10 @@ class SearchEngine:
         for mv in all_moves:
             tok = state.apply_move(mv)
             self.nodes += 1
-            w = state.check_winner_after_last_move()
-            state.undo_move(mv, tok)
+            try:
+                w = state.check_winner_after_last_move()
+            finally:
+                state.undo_move(mv, tok)
             if w == root_player:
                 return mv, self._make_telemetry(state.ply, 1, WIN_SCORE - 1.0, timer.elapsed())
             if w != root_opponent:
@@ -498,9 +562,15 @@ class SearchEngine:
         alpha_orig = alpha
         best_move = root_moves[0]
         best_score = -INF_SCORE
+        mover = state.player_to_move
 
         for idx, mv in enumerate(root_moves):
             self.timer.check_hard_deadline()
+            dr, dc = mv.dest
+            dest_own = int(state.owners[dr, dc])
+            was_gobble = dest_own != EMPTY
+            gobble_opp_medium = (dest_own == 3 - mover and mv.size == MEDIUM)
+
             tok = state.apply_move(mv)
             self.nodes += 1
             child_z = state.zobrist
@@ -512,11 +582,22 @@ class SearchEngine:
                     self.path_hashes.add(child_z)
                     try:
                         if idx == 0:
-                            score = -self._negamax(state, depth - 1, -beta, -alpha, 1)
+                            score = -self._negamax(
+                                state, depth - 1, -beta, -alpha, 1, mv.dest if gobble_opp_medium else None
+                            )
                         else:
-                            score = -self._negamax(state, depth - 1, -alpha - self.NULL_WIN_EPS, -alpha, 1)
+                            score = -self._negamax(
+                                state,
+                                depth - 1,
+                                -alpha - self.NULL_WIN_EPS,
+                                -alpha,
+                                1,
+                                mv.dest if gobble_opp_medium else None,
+                            )
                             if score > alpha and score < beta:
-                                score = -self._negamax(state, depth - 1, -beta, -alpha, 1)
+                                score = -self._negamax(
+                                    state, depth - 1, -beta, -alpha, 1, mv.dest if gobble_opp_medium else None
+                                )
                     finally:
                         self.path_hashes.discard(child_z)
             finally:
@@ -533,7 +614,7 @@ class SearchEngine:
                 self.beta_cutoffs += 1
                 if idx == 0:
                     self.first_move_cutoffs += 1
-                self._record_killer_and_history(state, mv, depth, 0)
+                self._record_killer_and_history(mover, mv, was_gobble, depth, 0)
                 break
 
         flag = TT_EXACT
@@ -544,6 +625,107 @@ class SearchEngine:
         self.tt.store(state.zobrist, depth, _to_tt_score(best_score, 0), flag, best_move)
         return best_move, best_score
 
+    def _quiesce_recapture(
+        self,
+        state: GameState,
+        alpha: float,
+        beta: float,
+        root_dist: int,
+        recapture_dest: tuple[int, int],
+    ) -> float:
+        """1-ply tactical recapture check when the horizon move gobbled a piece with MEDIUM."""
+        stand_pat = round(evaluate(state, state.player_to_move), 1)
+        if stand_pat >= beta:
+            return stand_pat
+        if stand_pat > alpha:
+            alpha = stand_pat
+
+        recaps = _generate_large_recaptures(state, recapture_dest)
+        if not recaps:
+            return stand_pat
+
+        best = stand_pat
+        for mv in recaps:
+            tok = state.apply_move(mv)
+            self.nodes += 1
+            try:
+                if root_dist + 1 > self.selective_depth:
+                    self.selective_depth = root_dist + 1
+                w = state.check_winner_after_last_move()
+                if w != 0:
+                    sc = -(WIN_SCORE - (root_dist + 1)) if w == state.player_to_move else (WIN_SCORE - (root_dist + 1))
+                elif state.ply >= constants.MAX_PLIES:
+                    sc = 0.0
+                else:
+                    sc = -round(evaluate(state, state.player_to_move), 1)
+            finally:
+                state.undo_move(mv, tok)
+
+            if sc > best:
+                best = sc
+            if sc > alpha:
+                alpha = sc
+            if alpha >= beta:
+                break
+        return best
+
+    def _search_child(
+        self,
+        state: GameState,
+        mv: Move,
+        move_idx: int,
+        depth: int,
+        alpha: float,
+        beta: float,
+        root_dist: int,
+        node_contempt: float,
+        can_reduce: bool,
+    ) -> tuple[float, bool]:
+        mover = state.player_to_move
+        dr, dc = mv.dest
+        dest_own = int(state.owners[dr, dc])
+        gobble_opp_medium = (dest_own == 3 - mover and mv.size == MEDIUM)
+        q_target = mv.dest if gobble_opp_medium else None
+
+        tok = state.apply_move(mv)
+        self.nodes += 1
+        child_z = state.zobrist
+        try:
+            if child_z in self.path_hashes:
+                return -node_contempt, True
+
+            self.path_hashes.add(child_z)
+            try:
+                if move_idx == 0:
+                    score = -self._negamax(state, depth - 1, -beta, -alpha, root_dist + 1, q_target)
+                else:
+                    if can_reduce:
+                        self.lmr_reductions += 1
+                        score = -self._negamax(
+                            state, depth - 2, -alpha - self.NULL_WIN_EPS, -alpha, root_dist + 1, None
+                        )
+                        if score > alpha:
+                            score = -self._negamax(
+                                state, depth - 1, -alpha - self.NULL_WIN_EPS, -alpha, root_dist + 1, q_target
+                            )
+                            if score > alpha and score < beta:
+                                score = -self._negamax(
+                                    state, depth - 1, -beta, -alpha, root_dist + 1, q_target
+                                )
+                    else:
+                        score = -self._negamax(
+                            state, depth - 1, -alpha - self.NULL_WIN_EPS, -alpha, root_dist + 1, q_target
+                        )
+                        if score > alpha and score < beta:
+                            score = -self._negamax(
+                                state, depth - 1, -beta, -alpha, root_dist + 1, q_target
+                            )
+                return score, False
+            finally:
+                self.path_hashes.discard(child_z)
+        finally:
+            state.undo_move(mv, tok)
+
     def _negamax(
         self,
         state: GameState,
@@ -551,6 +733,7 @@ class SearchEngine:
         alpha: float,
         beta: float,
         root_dist: int,
+        recapture_target: tuple[int, int] | None = None,
     ) -> float:
         if (self.nodes & 63) == 0 and self.timer is not None:
             self.timer.check_hard_deadline()
@@ -592,16 +775,48 @@ class SearchEngine:
                 if alpha >= beta:
                     return tt_score
 
-        # 3. Depth cutoff -> check terminal no-moves/exhausted via GameState.check_terminal(), else evaluate()
+        # 3. Leaf evaluation (skip redundant check_terminal when ALLOW_MOVES is True)
         if depth <= 0:
-            is_over, term_winner, _ = state.check_terminal()
-            if is_over:
-                if term_winner == 0:
-                    return 0.0
-                return WIN_SCORE - root_dist if term_winner == state.player_to_move else -WIN_SCORE + root_dist
+            if not constants.ALLOW_MOVES:
+                is_over, term_winner, _ = state.check_terminal()
+                if is_over:
+                    if term_winner == 0:
+                        return 0.0
+                    return WIN_SCORE - root_dist if term_winner == state.player_to_move else -WIN_SCORE + root_dist
+            if self.use_quiescence and recapture_target is not None:
+                return self._quiesce_recapture(state, alpha, beta, root_dist, recapture_target)
             return round(evaluate(state, state.player_to_move), 1)
 
-        # 4. Generate & order legal moves
+        mover = state.player_to_move
+        node_contempt = self.contempt if (root_dist & 1) == 0 else -self.contempt
+        best_score = -INF_SCORE
+        best_move: Move | None = None
+        used_cycle_score = False
+        next_move_idx = 0
+
+        # 4. Stage 1: Try TT move BEFORE generating & sorting all ~75 legal moves!
+        if self.use_staged_tt and tt_move is not None and _is_tt_move_legal(state, tt_move):
+            dr, dc = tt_move.dest
+            was_gobble = int(state.owners[dr, dc]) != EMPTY
+            score, cycle_hit = self._search_child(
+                state, tt_move, 0, depth, alpha, beta, root_dist, node_contempt, False
+            )
+            best_score = score
+            best_move = tt_move
+            used_cycle_score = cycle_hit
+            next_move_idx = 1
+            if score > alpha:
+                alpha = score
+            if alpha >= beta:
+                self.beta_cutoffs += 1
+                self.first_move_cutoffs += 1
+                self.tt_cutoffs += 1
+                self._record_killer_and_history(mover, tt_move, was_gobble, depth, root_dist)
+                if not used_cycle_score:
+                    self.tt.store(zobrist, depth, _to_tt_score(best_score, root_dist), TT_LOWER, best_move)
+                return best_score
+
+        # 5. Stage 2: Generate & order remaining legal moves
         moves = state.get_legal_moves()
         if not moves:
             is_over, term_winner, _ = state.check_terminal(moves)
@@ -618,41 +833,40 @@ class SearchEngine:
             state.player_to_move = 3 - state.player_to_move
             self.nodes += 1
             try:
-                return -self._negamax(state, depth - 1, -beta, -alpha, root_dist + 1)
+                return -self._negamax(state, depth - 1, -beta, -alpha, root_dist + 1, None)
             finally:
                 state.zobrist = prev_z
                 state.ply -= 1
                 state.player_to_move = 3 - state.player_to_move
 
-        ordered = self._order_moves(state, moves, tt_move, root_dist)
-        best_score = -INF_SCORE
-        best_move = ordered[0]
-        used_cycle_score = False
+        if next_move_idx == 1 and tt_move is not None:
+            remaining = [m for m in moves if m != tt_move]
+            ordered = self._order_moves(state, remaining, None, root_dist)
+        else:
+            ordered = self._order_moves(state, moves, tt_move, root_dist)
+            if best_move is None:
+                best_move = ordered[0]
 
-        node_contempt = self.contempt if (root_dist & 1) == 0 else -self.contempt
+        k0 = self.killers[root_dist][0] if root_dist < len(self.killers) else None
+        k1 = self.killers[root_dist][1] if root_dist < len(self.killers) else None
 
-        for idx, mv in enumerate(ordered):
-            tok = state.apply_move(mv)
-            self.nodes += 1
-            child_z = state.zobrist
-            try:
-                if child_z in self.path_hashes:
-                    score = -node_contempt
-                    cycle_hit = True
-                else:
-                    cycle_hit = False
-                    self.path_hashes.add(child_z)
-                    try:
-                        if idx == 0:
-                            score = -self._negamax(state, depth - 1, -beta, -alpha, root_dist + 1)
-                        else:
-                            score = -self._negamax(state, depth - 1, -alpha - self.NULL_WIN_EPS, -alpha, root_dist + 1)
-                            if score > alpha and score < beta:
-                                score = -self._negamax(state, depth - 1, -beta, -alpha, root_dist + 1)
-                    finally:
-                        self.path_hashes.discard(child_z)
-            finally:
-                state.undo_move(mv, tok)
+        for offset, mv in enumerate(ordered):
+            move_idx = next_move_idx + offset
+            dr, dc = mv.dest
+            was_gobble = int(state.owners[dr, dc]) != EMPTY
+            can_reduce = (
+                self.use_lmr
+                and depth >= 3
+                and move_idx >= 4
+                and not was_gobble
+                and mv != k0
+                and mv != k1
+                and not _move_uncovers_piece(state, mv)
+            )
+
+            score, cycle_hit = self._search_child(
+                state, mv, move_idx, depth, alpha, beta, root_dist, node_contempt, can_reduce
+            )
 
             if score > best_score:
                 best_score = score
@@ -662,9 +876,9 @@ class SearchEngine:
                 alpha = score
             if alpha >= beta:
                 self.beta_cutoffs += 1
-                if idx == 0:
+                if move_idx == 0:
                     self.first_move_cutoffs += 1
-                self._record_killer_and_history(state, mv, depth, root_dist)
+                self._record_killer_and_history(mover, mv, was_gobble, depth, root_dist)
                 break
 
         if not used_cycle_score:
@@ -685,6 +899,8 @@ class SearchEngine:
             "nodes": self.nodes,
             "nps": round(self.nodes / elapsed_s, 1) if elapsed_s > 1e-6 else 0.0,
             "tt_hits": self.tt.hits,
+            "tt_cutoffs": self.tt_cutoffs,
+            "lmr_reductions": self.lmr_reductions,
             "beta_cutoffs": self.beta_cutoffs,
             "first_move_cutoffs": self.first_move_cutoffs,
             "root_score": round(root_score, 2),
@@ -694,7 +910,7 @@ class SearchEngine:
 
 @register_agent("student_agent")
 class StudentAgent(Agent):
-    """Iterative-deepening PVS Alpha-Beta agent with Zobrist TT and strict time control."""
+    """Iterative-deepening PVS Alpha-Beta agent with Staged Zobrist TT, LMR, and strict time control."""
 
     def __init__(self) -> None:
         super().__init__()
