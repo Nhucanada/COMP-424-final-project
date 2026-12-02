@@ -37,8 +37,8 @@ All search and evaluation scores are floats with strict non-overlapping ranges:
 
 ```python
 WIN_SCORE = 100_000.0
-MATE_THRESHOLD = 95_000.0
-MAX_EVAL_SCORE = 9_000.0
+MATE_THRESHOLD = 90_000.0
+MAX_EVAL_SCORE = 50_000.0
 ```
 
 ### 2.3 Move Representation & Fast Indexing
@@ -190,6 +190,9 @@ After every `step()` call, `agent.last_search_info` is populated with:
     "nodes": int,                 # total nodes visited this step
     "nps": float,                 # nodes per second
     "tt_hits": int,               # transposition table hits
+    "tt_cutoffs": int,            # Stage-1 TT cutoffs prior to full move generation
+    "lmr_reductions": int,        # Late Move Reductions applied
+    "win_short_circuits": int,    # O(1) bitboard 1-ply win short-circuits
     "beta_cutoffs": int,          # total alpha-beta cutoffs
     "first_move_cutoffs": int,    # cutoffs occurring on move index 0 (measures move-ordering quality!)
     "root_score": float,          # backed-up evaluation from `player`'s perspective

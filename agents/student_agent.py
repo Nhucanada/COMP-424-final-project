@@ -675,15 +675,15 @@ class GameState:
 
 # Piece solidity inside lines (S, M, L), top-piece board values, and reserve values
 SIZE_F = (0.55, 0.80, 1.00)
-SIZE_W = (14.0, 30.0, 56.0)
+SIZE_W = (15.4, 30.0, 53.4)
 INTERSECTION_W = (2.5, 5.0, 9.0)
 RES_W = (8.0, 20.0, 42.0)
-LAST_LARGE_RESERVE_BONUS = 16.0
+LAST_LARGE_RESERVE_BONUS = 13.3
 
 # Open-line base weights indexed by win_length -> piece count in line
 _OPEN_LINE_W = {
     3: (0.0, 18.0, 165.0, 1000.0),
-    4: (0.0, 8.0, 54.0, 195.0, 1000.0),
+    4: (0.0, 9.4, 54.0, 195.0, 1000.0),
 }
 
 # Tactical horizon threat weights (calibrated to SearchEngine ASPIRATION_DELTA=140 & contempt=5/35)
@@ -1119,44 +1119,71 @@ def score_moves_static(state: GameState, moves: list[Move]) -> list[float]:
 
 
 def _is_tt_move_legal(state: GameState, move: Move) -> bool:
-    """Fast O(1) legality check for a TT move using only public GameState fields."""
+    """Fast O(1) legality check for a TT move using GameState pure-Python mirrors."""
     p = state.player_to_move
-    dr, dc = move.dest
-    if int(state.owners[dr, dc]) == OBSTACLE or int(state.sizes[dr, dc]) >= move.size:
+    dest = move.dest
+    d_idx = (dest[0] << 2) | dest[1]
+    s = move.size
+    if state._own[d_idx] == OBSTACLE or state._sz[d_idx] >= s:
         return False
-    if move.src is None:
-        return int(state.reserves[p, move.size]) >= 1
-    if not constants.ALLOW_MOVES or move.src == move.dest:
+    msrc = move.src
+    if msrc is None:
+        return state._res[p * 3 + s] >= 1
+    if not constants.ALLOW_MOVES or msrc == dest:
         return False
-    sr, sc = move.src
-    return int(state.owners[sr, sc]) == p and int(state.sizes[sr, sc]) == move.size
+    s_idx = (msrc[0] << 2) | msrc[1]
+    return state._own[s_idx] == p and state._sz[s_idx] == s
 
 
 def _move_uncovers_piece(state: GameState, move: Move) -> bool:
-    """Return True if lifting `move.src` exposes a covered piece underneath."""
-    if move.src is None or move.size == SMALL:
+    """Return True in O(1) if lifting `move.src` exposes a covered piece underneath."""
+    msrc = move.src
+    s = move.size
+    if msrc is None or s == SMALL:
         return False
-    sr, sc = move.src
-    if move.size == LARGE:
-        return int(state.board[sr, sc, MEDIUM]) != EMPTY or int(state.board[sr, sc, SMALL]) != EMPTY
-    return int(state.board[sr, sc, SMALL]) != EMPTY
+    sb = ((msrc[0] << 2) | msrc[1]) * 3
+    stk = state._stk
+    if s == LARGE:
+        return stk[sb + MEDIUM] != EMPTY or stk[sb + SMALL] != EMPTY
+    return stk[sb + SMALL] != EMPTY
 
 
 def _generate_large_recaptures(state: GameState, target_dest: tuple[int, int]) -> list[Move]:
-    """Generate all legal LARGE moves onto `target_dest` in O(1) without full move generation."""
-    dr, dc = target_dest
-    if int(state.owners[dr, dc]) == OBSTACLE or int(state.sizes[dr, dc]) >= LARGE:
+    """Generate all legal LARGE moves onto `target_dest` in O(1) via bitmasks."""
+    d_idx = (target_dest[0] << 2) | target_dest[1]
+    if not (state._fit2 & (1 << d_idx)):
         return []
     p = state.player_to_move
     recaps: list[Move] = []
     unchecked = Move._unchecked
-    if int(state.reserves[p, LARGE]) >= 1:
+    if state._res[p * 3 + LARGE] >= 1:
         recaps.append(unchecked(None, target_dest, LARGE))
     if constants.ALLOW_MOVES:
-        for sr, sc in _CELL_COORDS:
-            if (sr, sc) != target_dest and int(state.owners[sr, sc]) == p and int(state.sizes[sr, sc]) == LARGE:
-                recaps.append(unchecked((sr, sc), target_dest, LARGE))
+        pm_large = (state.p1_top_mask if p == PLAYER_1 else state.p2_top_mask) & ~state._fit2
+        bit_to_idx = state._bit_to_idx
+        while pm_large:
+            lsb = pm_large & -pm_large
+            pm_large ^= lsb
+            recaps.append(unchecked(_CELL_COORDS[bit_to_idx[lsb]], target_dest, LARGE))
     return recaps
+
+
+def _player_has_immediate_win(state: GameState, side: int) -> bool:
+    """Return True in O(1) if `side` has an exact legal, uncover-safe 1-ply winning move."""
+    k = int(constants.WIN_LENGTH)
+    side_mask = state.p1_top_mask if side == PLAYER_1 else state.p2_top_mask
+    if side_mask.bit_count() < k - 1:
+        return False
+    not_large = state._fit2
+    win_tbl = state._win_tables[k]
+    bit_to_idx = state._bit_to_idx
+    for ln_mask in state._live_line_masks:
+        side_in = side_mask & ln_mask
+        if side_in.bit_count() == k - 1:
+            rem_bit = (ln_mask ^ side_in) & not_large
+            if rem_bit and _can_complete_line(state, side, bit_to_idx[rem_bit], ln_mask, win_tbl):
+                return True
+    return False
 
 
 class SearchTimeout(Exception):
@@ -1256,7 +1283,7 @@ def _from_tt_score(score: float, root_dist: int) -> float:
 
 
 class SearchEngine:
-    """Iterative Deepening PVS Alpha-Beta engine with Staged TT, LMR, and Recapture Quiescence."""
+    """Iterative Deepening PVS Alpha-Beta engine with Staged TT, LMR, O(1) Win-in-1, and Quiescence."""
 
     NULL_WIN_EPS = 0.05
     ASPIRATION_DELTA = 140.0
@@ -1269,11 +1296,13 @@ class SearchEngine:
         use_lmr: bool = True,
         use_quiescence: bool = True,
         use_staged_tt: bool = True,
+        use_extensions: bool = True,
     ) -> None:
         self.tt = tt
         self.use_lmr = use_lmr
         self.use_quiescence = use_quiescence
         self.use_staged_tt = use_staged_tt
+        self.use_extensions = use_extensions
         self.killers: list[list[Move | None]] = [[None, None] for _ in range(self.MAX_PLY_DEPTH + 4)]
         self.history: list[list[int]] = [[0] * MOVE_SPACE for _ in range(3)]
         self.nodes = 0
@@ -1281,6 +1310,7 @@ class SearchEngine:
         self.first_move_cutoffs = 0
         self.tt_cutoffs = 0
         self.lmr_reductions = 0
+        self.win_short_circuits = 0
         self.selective_depth = 0
         self.contempt = 0.0
         self.timer: TimeManager | None = None
@@ -1331,16 +1361,24 @@ class SearchEngine:
         k1 = self.killers[root_dist][1] if root_dist < len(self.killers) else None
 
         scored: list[tuple[float, int, Move]] = []
+        append = scored.append
         for idx, mv in enumerate(moves):
             if tt_move is not None and mv == tt_move:
                 pri = 10_000_000.0
             else:
-                pri = static_scores[idx] + (hist_row[move_id(mv)] * 0.02)
+                dest = mv.dest
+                d_idx = (dest[0] << 2) | dest[1]
+                msrc = mv.src
+                if msrc is None:
+                    mid = (mv.size << 4) | d_idx
+                else:
+                    mid = 48 + (mv.size << 8) + (((msrc[0] << 2) | msrc[1]) << 4) + d_idx
+                pri = static_scores[idx] + (hist_row[mid] * 0.02)
                 if k0 is not None and mv == k0:
                     pri += 45_000.0
                 elif k1 is not None and mv == k1:
                     pri += 35_000.0
-            scored.append((pri, -idx, mv))
+            append((pri, -idx, mv))
 
         scored.sort(reverse=True)
         return [item[2] for item in scored]
@@ -1361,6 +1399,7 @@ class SearchEngine:
         self.first_move_cutoffs = 0
         self.tt_cutoffs = 0
         self.lmr_reductions = 0
+        self.win_short_circuits = 0
         self.selective_depth = 0
 
         root_player = state.player_to_move
@@ -1456,41 +1495,43 @@ class SearchEngine:
         best_move = root_moves[0]
         best_score = -INF_SCORE
         mover = state.player_to_move
+        own = state._own
 
         for idx, mv in enumerate(root_moves):
             self.timer.check_hard_deadline()
-            dr, dc = mv.dest
-            dest_own = int(state.owners[dr, dc])
+            dest = mv.dest
+            d_idx = (dest[0] << 2) | dest[1]
+            dest_own = own[d_idx]
             was_gobble = dest_own != EMPTY
             gobble_opp_medium = (dest_own == 3 - mover and mv.size == MEDIUM)
+            q_target = dest if gobble_opp_medium else None
+            next_depth = depth - 1
 
             tok = state.apply_move(mv)
             self.nodes += 1
             child_z = state.zobrist
             try:
-                is_rep = (child_z in self.path_hashes) or (self.game_history.get(child_z, 0) >= 1)
-                if is_rep:
-                    score = -self.contempt
+                if child_z in self.path_hashes:
+                    if _player_has_immediate_win(state, state.player_to_move):
+                        score = -(WIN_SCORE - 2)
+                    else:
+                        score = -self.contempt
                 else:
+                    is_past_rep = self.game_history.get(child_z, 0) >= 1
+                    rep_pen = 30.0 if (is_past_rep and self.contempt > 0.0) else 0.0
+                    eff_alpha = alpha + rep_pen
+                    eff_beta = beta + rep_pen
                     self.path_hashes.add(child_z)
                     try:
-                        if idx == 0:
-                            score = -self._negamax(
-                                state, depth - 1, -beta, -alpha, 1, mv.dest if gobble_opp_medium else None
-                            )
+                        if idx == 0 or eff_alpha >= eff_beta:
+                            raw_score = -self._negamax(state, next_depth, -eff_beta, -eff_alpha, 1, q_target)
                         else:
-                            score = -self._negamax(
-                                state,
-                                depth - 1,
-                                -alpha - self.NULL_WIN_EPS,
-                                -alpha,
-                                1,
-                                mv.dest if gobble_opp_medium else None,
+                            raw_score = -self._negamax(
+                                state, next_depth, -eff_alpha - self.NULL_WIN_EPS, -eff_alpha, 1, q_target
                             )
-                            if score > alpha and score < beta:
-                                score = -self._negamax(
-                                    state, depth - 1, -beta, -alpha, 1, mv.dest if gobble_opp_medium else None
-                                )
+                            if raw_score > eff_alpha and raw_score < eff_beta:
+                                raw_score = -self._negamax(state, next_depth, -eff_beta, -eff_alpha, 1, q_target)
+                        score = raw_score - rep_pen if (rep_pen and abs(raw_score) < MATE_THRESHOLD) else raw_score
                     finally:
                         self.path_hashes.discard(child_z)
             finally:
@@ -1549,6 +1590,10 @@ class SearchEngine:
                     sc = -(WIN_SCORE - (root_dist + 1)) if w == state.player_to_move else (WIN_SCORE - (root_dist + 1))
                 elif state.ply >= constants.MAX_PLIES:
                     sc = 0.0
+                elif self.use_extensions and _player_has_immediate_win(state, state.player_to_move):
+                    if root_dist + 2 > self.selective_depth:
+                        self.selective_depth = root_dist + 2
+                    sc = -(WIN_SCORE - (root_dist + 2))
                 else:
                     sc = -round(evaluate(state, state.player_to_move), 1)
             finally:
@@ -1566,6 +1611,7 @@ class SearchEngine:
         self,
         state: GameState,
         mv: Move,
+        dest_own: int,
         move_idx: int,
         depth: int,
         alpha: float,
@@ -1575,22 +1621,23 @@ class SearchEngine:
         can_reduce: bool,
     ) -> tuple[float, bool]:
         mover = state.player_to_move
-        dr, dc = mv.dest
-        dest_own = int(state.owners[dr, dc])
         gobble_opp_medium = (dest_own == 3 - mover and mv.size == MEDIUM)
         q_target = mv.dest if gobble_opp_medium else None
+        next_depth = depth - 1
 
         tok = state.apply_move(mv)
         self.nodes += 1
         child_z = state.zobrist
         try:
             if child_z in self.path_hashes:
+                if _player_has_immediate_win(state, state.player_to_move):
+                    return -(WIN_SCORE - (root_dist + 2)), False
                 return -node_contempt, True
 
             self.path_hashes.add(child_z)
             try:
                 if move_idx == 0:
-                    score = -self._negamax(state, depth - 1, -beta, -alpha, root_dist + 1, q_target)
+                    score = -self._negamax(state, next_depth, -beta, -alpha, root_dist + 1, q_target)
                 else:
                     if can_reduce:
                         self.lmr_reductions += 1
@@ -1599,19 +1646,19 @@ class SearchEngine:
                         )
                         if score > alpha:
                             score = -self._negamax(
-                                state, depth - 1, -alpha - self.NULL_WIN_EPS, -alpha, root_dist + 1, q_target
+                                state, next_depth, -alpha - self.NULL_WIN_EPS, -alpha, root_dist + 1, q_target
                             )
                             if score > alpha and score < beta:
                                 score = -self._negamax(
-                                    state, depth - 1, -beta, -alpha, root_dist + 1, q_target
+                                    state, next_depth, -beta, -alpha, root_dist + 1, q_target
                                 )
                     else:
                         score = -self._negamax(
-                            state, depth - 1, -alpha - self.NULL_WIN_EPS, -alpha, root_dist + 1, q_target
+                            state, next_depth, -alpha - self.NULL_WIN_EPS, -alpha, root_dist + 1, q_target
                         )
                         if score > alpha and score < beta:
                             score = -self._negamax(
-                                state, depth - 1, -beta, -alpha, root_dist + 1, q_target
+                                state, next_depth, -beta, -alpha, root_dist + 1, q_target
                             )
                 return score, False
             finally:
@@ -1650,6 +1697,13 @@ class SearchEngine:
             if alpha >= beta:
                 return beta
 
+        # Exact O(1) 1-ply win short-circuit (exact for depth >= 1; +1 ply mate horizon at leaves)
+        if (depth >= 1 or self.use_extensions) and _player_has_immediate_win(state, state.player_to_move):
+            self.win_short_circuits += 1
+            if root_dist + 1 > self.selective_depth:
+                self.selective_depth = root_dist + 1
+            return max_possible
+
         # 2. Transposition Table probe
         alpha_orig = alpha
         zobrist = state.zobrist
@@ -1681,6 +1735,7 @@ class SearchEngine:
             return round(evaluate(state, state.player_to_move), 1)
 
         mover = state.player_to_move
+        own = state._own
         node_contempt = self.contempt if (root_dist & 1) == 0 else -self.contempt
         best_score = -INF_SCORE
         best_move: Move | None = None
@@ -1689,10 +1744,12 @@ class SearchEngine:
 
         # 4. Stage 1: Try TT move BEFORE generating & sorting all ~75 legal moves!
         if self.use_staged_tt and tt_move is not None and _is_tt_move_legal(state, tt_move):
-            dr, dc = tt_move.dest
-            was_gobble = int(state.owners[dr, dc]) != EMPTY
+            dest = tt_move.dest
+            d_idx = (dest[0] << 2) | dest[1]
+            dest_own = own[d_idx]
+            was_gobble = dest_own != EMPTY
             score, cycle_hit = self._search_child(
-                state, tt_move, 0, depth, alpha, beta, root_dist, node_contempt, False
+                state, tt_move, dest_own, 0, depth, alpha, beta, root_dist, node_contempt, False
             )
             best_score = score
             best_move = tt_move
@@ -1719,18 +1776,12 @@ class SearchEngine:
                 return WIN_SCORE - root_dist if term_winner == state.player_to_move else -WIN_SCORE + root_dist
 
             # Forced pass when ALLOW_MOVES is False and opponent still has placements
-            _, _, z_turn = _get_zobrist_tables()
-            prev_z = state.zobrist
-            state.zobrist = prev_z ^ z_turn
-            state.ply += 1
-            state.player_to_move = 3 - state.player_to_move
+            prev_z = state.apply_pass()
             self.nodes += 1
             try:
                 return -self._negamax(state, depth - 1, -beta, -alpha, root_dist + 1, None)
             finally:
-                state.zobrist = prev_z
-                state.ply -= 1
-                state.player_to_move = 3 - state.player_to_move
+                state.undo_pass(prev_z)
 
         if next_move_idx == 1 and tt_move is not None:
             remaining = [m for m in moves if m != tt_move]
@@ -1745,8 +1796,10 @@ class SearchEngine:
 
         for offset, mv in enumerate(ordered):
             move_idx = next_move_idx + offset
-            dr, dc = mv.dest
-            was_gobble = int(state.owners[dr, dc]) != EMPTY
+            dest = mv.dest
+            d_idx = (dest[0] << 2) | dest[1]
+            dest_own = own[d_idx]
+            was_gobble = dest_own != EMPTY
             can_reduce = (
                 self.use_lmr
                 and depth >= 3
@@ -1758,7 +1811,7 @@ class SearchEngine:
             )
 
             score, cycle_hit = self._search_child(
-                state, mv, move_idx, depth, alpha, beta, root_dist, node_contempt, can_reduce
+                state, mv, dest_own, move_idx, depth, alpha, beta, root_dist, node_contempt, can_reduce
             )
 
             if score > best_score:
@@ -1794,6 +1847,7 @@ class SearchEngine:
             "tt_hits": self.tt.hits,
             "tt_cutoffs": self.tt_cutoffs,
             "lmr_reductions": self.lmr_reductions,
+            "win_short_circuits": self.win_short_circuits,
             "beta_cutoffs": self.beta_cutoffs,
             "first_move_cutoffs": self.first_move_cutoffs,
             "root_score": round(root_score, 2),
