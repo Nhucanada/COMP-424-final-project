@@ -2,6 +2,10 @@
   mcgill_id: "Your McGill ID"
   email: "email@mail.mcgill.ca"
 
+- name: "Elspeth Lock"
+  mcgill_id: "261162531"
+  email: "elspeth.lock@mail.mcgill.ca"
+
 - name: "Your full name as it appears on your transcript"
   mcgill_id: "Your McGill ID"
   email: "email@mail.mcgill.ca"

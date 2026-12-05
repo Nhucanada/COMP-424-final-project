@@ -1282,6 +1282,12 @@ def _from_tt_score(score: float, root_dist: int) -> float:
     return score
 
 
+def _tt_key(state: GameState) -> int:
+    """Include the game ply because the same position can have a different value near the ply cap."""
+    ply_salt = (state.ply * 0x9E3779B97F4A7C15) & ((1 << 64) - 1)
+    return state.zobrist ^ ply_salt
+
+
 class SearchEngine:
     """Iterative Deepening PVS Alpha-Beta engine with Staged TT, LMR, O(1) Win-in-1, and Quiescence."""
 
@@ -1438,7 +1444,7 @@ class SearchEngine:
         else:
             self.contempt = 5.0
 
-        tt_entry = self.tt.probe(state.zobrist)
+        tt_entry = self.tt.probe(_tt_key(state))
         root_tt_move = tt_entry[3] if tt_entry is not None else None
         ordered_root = self._order_moves(state, candidate_moves, root_tt_move, 0)
         best_move = ordered_root[0]
@@ -1556,7 +1562,7 @@ class SearchEngine:
             flag = TT_UPPER
         elif best_score >= beta:
             flag = TT_LOWER
-        self.tt.store(state.zobrist, depth, _to_tt_score(best_score, 0), flag, best_move)
+        self.tt.store(_tt_key(state), depth, _to_tt_score(best_score, 0), flag, best_move)
         return best_move, best_score
 
     def _quiesce_recapture(
@@ -1706,8 +1712,8 @@ class SearchEngine:
 
         # 2. Transposition Table probe
         alpha_orig = alpha
-        zobrist = state.zobrist
-        tt_entry = self.tt.probe(zobrist)
+        tt_key = _tt_key(state)
+        tt_entry = self.tt.probe(tt_key)
         tt_move: Move | None = None
         if tt_entry is not None:
             tt_depth, raw_tt_score, tt_flag, tt_move = tt_entry
@@ -1763,7 +1769,7 @@ class SearchEngine:
                 self.tt_cutoffs += 1
                 self._record_killer_and_history(mover, tt_move, was_gobble, depth, root_dist)
                 if not used_cycle_score:
-                    self.tt.store(zobrist, depth, _to_tt_score(best_score, root_dist), TT_LOWER, best_move)
+                    self.tt.store(tt_key, depth, _to_tt_score(best_score, root_dist), TT_LOWER, best_move)
                 return best_score
 
         # 5. Stage 2: Generate & order remaining legal moves
@@ -1833,7 +1839,7 @@ class SearchEngine:
                 flag = TT_UPPER
             elif best_score >= beta:
                 flag = TT_LOWER
-            self.tt.store(zobrist, depth, _to_tt_score(best_score, root_dist), flag, best_move)
+            self.tt.store(tt_key, depth, _to_tt_score(best_score, root_dist), flag, best_move)
 
         return best_score
 
